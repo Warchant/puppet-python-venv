@@ -3,6 +3,7 @@
 require 'spec_helper'
 require 'tmpdir'
 require 'fileutils'
+require 'open3'
 
 describe Puppet::Type.type(:python_venv).provider(:pip) do
   let(:tmpdir) { Dir.mktmpdir('python_venv_spec') }
@@ -530,15 +531,15 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         make_venv(venv)
         File.write(File.join(venv, 'old'), 'x')
         write_committed_state('inputs' => { 'old' => true })
-        stopped = false
+        killed = false
         allow(File).to receive(:rename).and_wrap_original do |m, from, to|
-          if to == venv && !stopped
-            stopped = true
-            raise Interrupt
-          end
+          killed ||= to == venv
+          raise Interrupt if killed # a killed process does not rename anything any more
           m.call(from, to)
         end
         expect { provider.create }.to raise_error(Interrupt)
+        killed = nil
+        allow(File).to receive(:rename).and_call_original
         File.symlink('.venv.builds/x', File.join(tmpdir, '.venv.link.1')) # a killed process leaves it
         expect(File.exist?(venv)).to be false
         commands.clear
@@ -576,17 +577,134 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       end
     end
 
-    it 'uses two renames when this processor or system has no known system call' do
-      make_venv(venv)
-      ['riscv64', 'x86_64'].each do |cpu|
-        stub_const('RUBY_PLATFORM', 'x86_64-freebsd') if cpu == 'x86_64'
-        stub_const('RbConfig::CONFIG', RbConfig::CONFIG.merge('host_cpu' => cpu))
-        expect(provider).not_to receive(:syscall)
-        expect(provider.send(:exchange, venv, builds)).to be false
+    describe 'the exchange of a directory and a symlink' do
+      let(:link) { File.join(tmpdir, 'link') }
+
+      before(:each) do
+        make_venv(venv)
+        File.symlink('new', link)
       end
-      provider.create
-      expect(File.symlink?(venv)).to be true
-      expect(build_dirs.size).to eq(1)
+
+      def run_scripts
+        allow(provider).to receive(:python_cmd).and_return('python3')
+        allow(provider).to receive(:execute) do |cmd, _opts|
+          commands << cmd
+          text, status = Open3.capture2e(*cmd)
+          raise Puppet::ExecutionFailure, text unless status.success?
+          process_output(text, 0)
+        end
+      end
+
+      def exchanged?
+        File.symlink?(venv) && File.readlink(venv) == 'new' && File.exist?(File.join(link, 'pyvenv.cfg'))
+      end
+
+      it 'uses the system call of ruby, and no python' do
+        expect(provider.send(:exchange, link, venv)).to be true
+        expect(exchanged?).to be true
+        expect(commands).to be_empty
+      end
+
+      it 'uses python when the system call of ruby fails' do
+        run_scripts
+        allow(provider).to receive(:syscall).and_raise(Errno::ENOSYS)
+        expect(provider.send(:exchange, link, venv)).to be true
+        expect(exchanged?).to be true
+        expect(commands.size).to eq(1)
+      end
+
+      it 'uses python when ruby has no system call for this processor or system' do
+        run_scripts
+        expect(provider).not_to receive(:syscall)
+        stub_const('RbConfig::CONFIG', RbConfig::CONFIG.merge('host_cpu' => 'riscv64'))
+        expect(provider.send(:exchange, link, venv)).to be true
+        stub_const('RbConfig::CONFIG', RbConfig::CONFIG.merge('host_cpu' => 'x86_64'))
+        stub_const('RUBY_PLATFORM', 'x86_64-freebsd')
+        File.delete(venv)
+        File.rename(link, venv)
+        File.symlink('new', link)
+        expect(provider.send(:exchange, link, venv)).to be true
+        expect(exchanged?).to be true
+      end
+
+      it 'does not exchange again when the call reports an error after a success' do
+        run_scripts
+        allow(provider).to receive(:syscall).and_wrap_original do |m, *args|
+          m.call(*args)
+          raise Errno::EINTR
+        end
+        expect(provider.send(:exchange, link, venv)).to be true
+        expect(exchanged?).to be true
+        expect(commands).to be_empty
+      end
+
+      it 'does not trust a call that reports a success and changes nothing' do
+        allow(provider).to receive(:syscall).and_return(0)
+        expect(provider.send(:exchange, link, venv)).to be false # the fake python does nothing too
+        expect(commands.size).to eq(1)
+      end
+
+      it 'reports a failure of both, and changes nothing' do
+        run_scripts
+        allow(provider).to receive(:syscall).and_raise(NotImplementedError)
+        expect(provider.send(:exchange, link, File.join(tmpdir, 'missing'))).to be false
+        expect(File.readlink(link)).to eq('new')
+        allow(provider).to receive(:python_cmd).and_return('/no/python')
+        expect(provider.send(:exchange, link, venv)).to be false
+        expect(File.readlink(link)).to eq('new')
+        expect(File.symlink?(venv)).to be false
+      end
+    end
+
+    context 'when this system cannot exchange two names' do
+      before(:each) do
+        allow(provider).to receive(:exchange).and_return(false)
+        make_venv(venv)
+        File.write(File.join(venv, 'old'), 'x')
+      end
+
+      it 'uses two renames, with a warning' do
+        expect(Puppet).to receive(:warning).with(%r{#{venv}: this system cannot replace a directory}).once
+        provider.create
+        expect(File.symlink?(venv)).to be true
+        expect(build_dirs.size).to eq(1)
+      end
+
+      it 'gives no warning for a venv that is a symlink already' do
+        provider.create
+        expect(Puppet).not_to receive(:warning)
+        described_class.new(resource).tap { |p|
+          allow(p).to receive(:execute) do |cmd, _opts|
+            make_venv(cmd.last) if cmd[1..2] == ['-m', 'venv']
+            process_output('', 0)
+          end
+          allow(p).to receive_messages(resolved_base_python: base_python, run_verifier: verifier_ok)
+        }.create
+      end
+
+      # Interrupt: a signal between the two renames
+      [Errno::EIO, Interrupt].each do |error|
+        it "moves the old venv back when the second rename ends with #{error}" do
+          allow(File).to receive(:rename).and_wrap_original do |m, from, to|
+            raise error if to == venv && File.symlink?(from)
+            m.call(from, to)
+          end
+          expect { provider.create }.to raise_error(error)
+          expect(File.symlink?(venv)).to be false
+          expect(File.exist?(File.join(venv, 'old'))).to be true
+          expect(build_dirs.grep(%r{retired})).to be_empty
+          expect(Dir.children(tmpdir).grep(%r{link})).to be_empty
+        end
+      end
+
+      it 'leaves the old venv when the first rename fails' do
+        allow(File).to receive(:rename).and_wrap_original do |m, from, to|
+          raise Errno::EACCES if from == venv
+          m.call(from, to)
+        end
+        expect { provider.create }.to raise_error(Errno::EACCES)
+        expect(File.exist?(File.join(venv, 'old'))).to be true
+      end
     end
 
     it 'leaves no symlink when it cannot replace the old one' do
@@ -755,8 +873,9 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(build_dirs.size).to eq(1)
     end
 
-    it 'uses two renames when the system call fails' do
+    it 'uses two renames when each system call fails' do
       make_venv(venv)
+      stub_execute(fail_on: ->(cmd) { cmd.include?(described_class::EXCHANGE_SCRIPT) })
       expect(provider).to receive(:syscall).and_raise(Errno::EINVAL)
       provider.create
       expect(File.symlink?(venv)).to be true

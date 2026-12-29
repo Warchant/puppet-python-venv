@@ -54,10 +54,12 @@ Where the new venv is built depends on `atomic`:
 | Power loss during the switch | the old venv or the new one, never none: a symlink is replaced with one `rename`; a directory (the first switch) and the symlink exchange their names with one system call | - |
 | Power loss just after the switch | the next run removes the old venv and reports a change, so `notify` restarts the services | - |
 
-The exchange needs Linux 3.15 or newer on x86_64, arm64 or arm, and support in the file system
-(for example ext4, xfs, btrfs, f2fs, overlayfs, tmpfs). Without it, the directory is moved away
-first. If the run stops at that moment, the path is missing until the next run, which finishes
-the switch without network.
+The exchange needs Linux 3.15 or newer and support in the file system (for example ext4, xfs,
+btrfs, f2fs, overlayfs, tmpfs). The provider calls it from Ruby (x86_64, arm64, arm), and if that
+fails, from Python (glibc 2.28 or newer). Without the exchange, the provider writes a warning and
+uses two renames. If the second one fails, the old venv gets its path back. If the run is killed or
+the power goes off between the two, the path is missing until the next run, which finishes the
+switch without network.
 
 Use `atomic => false` only where the disk has no room for a second copy, and the venv can be
 unavailable. Changing `atomic` takes effect at the next rebuild, which converts the layout

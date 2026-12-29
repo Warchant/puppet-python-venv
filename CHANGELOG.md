@@ -42,7 +42,9 @@ All notable changes to this project will be documented in this file.
 - With `atomic => true`, the first switch replaced a directory with a symlink in two
   renames. For a moment there was no venv, and if the run stopped there, the next run
   deleted both complete venvs. The two now exchange their names in one system call. On a
-  system without it, the next run finishes the switch, without network.
+  system without it, the provider writes a warning and uses two renames: if the second one
+  fails, the old venv gets its path back, and if the run stops between them, the next run
+  finishes the switch, without network.
 - With `atomic => true`, if a run stopped just after the switch, the next run was in sync:
   the old venv stayed on the disk, and `notify` did not restart the services. The next run
   now removes the old venv and reports a change.

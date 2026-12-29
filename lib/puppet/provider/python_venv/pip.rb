@@ -59,6 +59,16 @@ Puppet::Type.type(:python_venv).provide(:pip) do
   const_set(:AT_FDCWD, -100)
   const_set(:RENAME_EXCHANGE, 2)
 
+  # The same call through the C library, which knows the number for each CPU (glibc 2.28).
+  # argv: the two paths.
+  const_set(:EXCHANGE_SCRIPT, <<~'PYTHON')
+import ctypes, os, sys
+first, second = [os.fsencode(p) for p in sys.argv[1:]]
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renameat2(-100, first, -100, second, 2) != 0:
+    sys.exit(os.strerror(ctypes.get_errno()))
+PYTHON
+
   # Verifies every installed distribution in the venv against its dist-info/RECORD.
   # A distribution with an egg-info (from `setup.py install`, which pip before 23.1 can
   # use) has no hashes and sizes. For it, each file in installed-files.txt must exist, and
@@ -1390,9 +1400,7 @@ sys.exit(0 if result['ok'] else 1)
   # Atomically point venv_path at build_dir: rename a new symlink over the old one.
   # One rename cannot replace a real directory (a venv created by 0.1.0 or with
   # atomic => false). Then the symlink and the directory exchange their names, in one
-  # system call. If the system cannot do that, the directory is moved away first: for a
-  # moment there is nothing at venv_path, and if the run stops there,
-  # finish_interrupted_switch repairs it at the next run.
+  # system call, or with two renames if the system cannot do that.
   def switch_to(build_dir)
     point_path_to(build_dir) do |link|
       next unless File.directory?(venv_path) && !File.symlink?(venv_path)
@@ -1401,9 +1409,21 @@ sys.exit(0 if result['ok'] else 1)
       if exchange(link, venv_path)
         File.rename(link, retired) # `link` is the old directory now
       else
-        File.rename(venv_path, retired)
+        replace_in_two_steps(link, retired)
       end
     end
+  end
+
+  # For a moment there is nothing at venv_path. If the second rename does not succeed, the
+  # directory gets its name back. If the run is killed there, or the power goes off,
+  # finish_interrupted_switch repairs it at the next run.
+  def replace_in_two_steps(link, retired)
+    Puppet.warning("Python venv #{venv_path}: this system cannot replace a directory with a symlink in one step. " \
+                   'Two renames are used, once. If the run stops between them, the venv is missing until the next run')
+    File.rename(venv_path, retired)
+    File.rename(link, venv_path)
+  ensure
+    File.rename(retired, venv_path) if File.directory?(retired) && !File.symlink?(venv_path) && !File.exist?(venv_path)
   end
 
   # The block gets the path of the new symlink, just before it gets the name venv_path.
@@ -1453,18 +1473,30 @@ sys.exit(0 if result['ok'] else 1)
     files.each { |f| remove_path(f) }
   end
 
-  # Exchange the names of two paths in one step (Linux 3.15). Returns false when this
-  # system or file system does not support it; then nothing changed.
-  def exchange(first, second)
+  # Exchange the names of a symlink and a directory in one step (Linux 3.15). Returns false
+  # when this system or file system does not support it; then nothing changed. The disk
+  # shows if a call succeeded: a second call after a success would undo it.
+  def exchange(link, dir)
+    [:exchange_with_ruby, :exchange_with_python].any? do |call|
+      begin
+        send(call, link, dir)
+      rescue StandardError, NotImplementedError => e
+        Puppet.debug("Python venv #{venv_path}: #{call} failed (#{e.class}: #{e.message})")
+      end
+      File.symlink?(dir)
+    end
+  end
+
+  def exchange_with_ruby(link, dir)
     number = self.class::RENAMEAT2.find { |cpu, _| RbConfig::CONFIG['host_cpu'].start_with?(cpu) }&.last
-    return false unless number && RUBY_PLATFORM.include?('linux')
+    return unless number && RUBY_PLATFORM.include?('linux')
 
     cwd = self.class::AT_FDCWD
-    syscall(number, cwd, first, cwd, second, self.class::RENAME_EXCHANGE)
-    true
-  rescue SystemCallError, NotImplementedError, NoMethodError => e
-    Puppet.debug("Python venv #{venv_path}: no atomic exchange (#{e.class}: #{e.message})")
-    false
+    syscall(number, cwd, link, cwd, dir, self.class::RENAME_EXCHANGE)
+  end
+
+  def exchange_with_python(link, dir)
+    execute([python_cmd, '-I', '-c', self.class::EXCHANGE_SCRIPT, link, dir], failonfail: true, combine: true)
   end
 
   # A run that stopped in switch_to can leave no venv at venv_path. Both venvs are then
