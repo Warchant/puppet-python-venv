@@ -4,7 +4,7 @@ require 'spec_helper'
 require 'tmpdir'
 require 'fileutils'
 
-# incremental => true: upgrade a copy of the active venv, then switch to it
+# incremental => true (the default): upgrade a copy of the active venv, then switch to it
 describe Puppet::Type.type(:python_venv).provider(:pip) do
   let(:tmpdir) { Dir.mktmpdir('python_venv_incremental_spec') }
   let(:venv) { File.join(tmpdir, 'venv') }
@@ -17,8 +17,6 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       python_executable: '/usr/bin/python3',
       requirements: ['requests==2.28.1'],
       requirements_files: [req_file],
-      atomic: true,
-      incremental: true,
     }
   end
   let(:resource) { Puppet::Type.type(:python_venv).new(resource_params) }
@@ -332,7 +330,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(from_scratch?).to be true
       end
 
-      it 'is built from scratch when system_site_packages is different' do
+      it 'is built from scratch when it has access to the system packages' do
         write_marker(legacy)
         allow(File).to receive(:realpath).and_call_original
         allow(File).to receive(:realpath).with(File.join(venv, 'bin', 'python')).and_return(base_python)
@@ -467,7 +465,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       ['the old file has a nested file', ['-r other.txt', 'six==1'], ['-r other.txt', 'six==2'], %r{cannot be compared: -r other.txt}],
       ['the new file has constraints', ['six==1'], ['-c constraints.txt', 'six==2'], %r{cannot be compared}],
       ['the new file has an editable install', ['six==1'], ['-e .', 'six==2'], %r{cannot be compared}],
-      ['a requirement is a URL', ['six==1'], ['six @ https://example.com/six.whl'], %r{cannot be compared}],
+      ['a requirement is a URL', ['six==1'], ['six @ https://user:secret@example.com/six.whl'], %r{cannot be compared: six @ https://\*{4}@example\.com/six\.whl\z}],
       ['a requirement is a path', ['six==1'], ['./wheels/six.whl'], %r{cannot be compared}],
     ].each do |description, old, new, reason|
       it "blocks an upgrade when #{description}" do
@@ -487,8 +485,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(provider.incremental_blocker(inputs(['six==1']), inputs([], ['six==1']))).to be_nil
     end
 
-    it 'blocks an upgrade when system_site_packages changes' do
-      expect(provider.incremental_blocker(inputs(['six==1']), inputs(['six==2'], system_site_packages: true)))
+    it 'blocks an upgrade when the old venv has access to the system packages' do
+      expect(provider.incremental_blocker(inputs(['six==1'], system_site_packages: true), inputs(['six==2'])))
         .to match(%r{system_site_packages})
     end
 

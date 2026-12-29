@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Release 0.2.0
 
+**Breaking changes**
+
+- The `system_site_packages` parameter is removed. A venv has no access to the system
+  packages: put each package that the application needs in the requirements. A manifest
+  that sets the parameter fails, so remove it first. A venv that was built with
+  `system_site_packages => true` is rebuilt once; other venvs are not.
+- `atomic` is now `true` by default, and the new `incremental` parameter too. The change does
+  not start a rebuild. At its next rebuild, a venv directory becomes a symlink to a build in
+  `.<name>.builds/`. The disk must have space for two venvs. When only versions change, a
+  requirement without a version is not upgraded, and packages that are not needed any more
+  can stay. To keep the behavior of 0.1.x, set `atomic => false`; this also sets
+  `incremental` to `false`.
+
 **Features**
 
 - New `wheel_dir` parameter: a local directory for package files. Packages are installed
@@ -15,9 +28,9 @@ All notable changes to this project will be documented in this file.
   so a link that breaks often does not stop it. An index can need a login (`pip.conf`,
   `.netrc` or `pip_args`), a wheel is built from a package that has only a source archive,
   and files are taken from the HTTP cache of pip if they are there.
-- New `incremental` parameter (default `false`, needs `atomic => true`). When requirements
-  were only added or changed, the new build starts as a copy of the active venv, and pip
-  installs only the difference. If pip fails, the old venv stays active and the copy is
+- New `incremental` parameter (needs `atomic => true`, and is then the default). When
+  requirements were only added or changed, the new build starts as a copy of the active venv,
+  and pip installs only the difference. If pip fails, the old venv stays active and the copy is
   kept; the next Puppet run continues in it, and pip takes the complete downloads from
   its cache. The copy can start from a venv of 0.1.0 and of `atomic => false` too. After 3
   installs that did not finish, and in every case where a copy is not safe (a removed
@@ -38,6 +51,7 @@ All notable changes to this project will be documented in this file.
   the old venv stayed on the disk, and `notify` did not restart the services. The next run
   now removes the old venv and reports a change.
 - A build that was deleted only in part (Puppet was killed) could be used again.
+- A login in the URL of a changed requirement is not written to the log any more.
 
 **Tests**
 

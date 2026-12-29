@@ -42,25 +42,6 @@ describe 'python_venv resource' do
     end
   end
 
-  describe 'venv with system site packages' do
-    let(:manifest) do
-      <<-PUPPET
-        python_venv { '#{venv_path}':
-          ensure               => present,
-          system_site_packages => true,
-        }
-      PUPPET
-    end
-
-    it 'creates venv with system site packages access' do
-      apply_manifest(manifest, catch_failures: true)
-
-      # Check that pyvenv.cfg contains include-system-site-packages = true
-      pyvenv_config = file("#{venv_path}/pyvenv.cfg").content
-      expect(pyvenv_config).to match(%r{include-system-site-packages\s*=\s*true}i)
-    end
-  end
-
   describe 'venv with individual requirements' do
     let(:manifest) do
       <<-PUPPET

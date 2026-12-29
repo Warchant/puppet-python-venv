@@ -18,6 +18,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       requirements_files: [req_file],
       pip_args: ['--index-url', 'https://mirror.example/simple'],
       verify: verify,
+      atomic: false,
     }
   end
   let(:resource) { Puppet::Type.type(:python_venv).new(resource_params) }
@@ -95,7 +96,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   end
 
   describe '#calculate_expected_state' do
-    it 'tracks files, individual requirements and system_site_packages' do
+    it 'tracks files and individual requirements, and no access to the system packages' do
       state = provider.calculate_expected_state
       expect(state["file:#{req_file}"]).to eq(Digest::SHA256.hexdigest(File.read(req_file)))
       expect(state["file_list:#{req_file}"]).to eq(['six==1.16.0'])
@@ -219,10 +220,10 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(provider.requirements_in_sync?).to be false
     end
 
-    it 'is false when system_site_packages changes' do
-      write_committed_state
-      resource[:system_site_packages] = true
+    it 'is false when 0.1.x gave the venv access to the system packages' do
+      write_committed_state('inputs' => provider.calculate_expected_state.merge('system_site_packages' => true))
       expect(provider.requirements_in_sync?).to be false
+      expect(provider.out_of_sync_reason).to eq(described_class::REQUIREMENTS_CHANGED)
     end
 
     it 'is false when the base python changes' do
@@ -299,6 +300,12 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(provider.out_of_sync_reason).to eq(described_class::LEGACY_STATE)
       end
 
+      it 'does not adopt a venv with access to the system packages' do
+        write_legacy_state(provider.calculate_expected_state.reject { |k, _| k == 'system_site_packages' })
+        File.write(File.join(venv, 'pyvenv.cfg'), "include-system-site-packages = true\n")
+        expect(provider.out_of_sync_reason).to eq(described_class::REQUIREMENTS_CHANGED)
+      end
+
       it 'reports changed requirements when they differ' do
         write_legacy_state('individual_requirements' => 'x', 'individual_requirements_list' => ['other==1.0'])
         expect(provider.out_of_sync_reason).to eq(described_class::REQUIREMENTS_CHANGED)
@@ -362,7 +369,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   end
 
   describe '#create with atomic => true (build aside, then switch)' do
-    let(:resource_params) { super().merge(atomic: true) }
+    let(:resource_params) { super().merge(atomic: true, incremental: false) }
     let(:commands) { [] }
     let(:verifier_results) { [verifier_ok] }
     let(:verifier_modes) { [] }
@@ -725,10 +732,9 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       it_behaves_like 'a failed build', %r{flush}
     end
 
-    it 'gives --system-site-packages to python -m venv' do
-      resource[:system_site_packages] = true
+    it 'makes a venv without access to the system packages' do
       provider.create
-      expect(commands.first).to eq(['/usr/bin/python3', '-m', 'venv', '--system-site-packages', File.join(builds, build_dirs.first)])
+      expect(commands.first).to eq(['/usr/bin/python3', '-m', 'venv', File.join(builds, build_dirs.first)])
     end
 
     it 'fails when python -m venv fails, also when it made all files' do
@@ -789,7 +795,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
   end
 
-  describe '#create with atomic => false (default: rebuild in place)' do
+  describe '#create with atomic => false (rebuild in place)' do
     let(:commands) { [] }
     let(:verifier_results) { [verifier_ok] }
     let(:builds) { File.join(tmpdir, '.venv.builds') }
@@ -900,6 +906,17 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
                                       '- Individual requirements changed:', '+ j==1', '- i==1',
                                       '- system_site_packages changed: false => true',
                                       '- Requirements file removed: /gone'])
+    end
+
+    it 'do not have the login of a URL' do
+      messages = []
+      allow(Puppet).to receive(:info) { |text| messages << text.strip }
+      old = ['a==1 @ https://u:p%40ss@x.example/a.whl', '--index-url https://u:p@ss@x.example/simple']
+      new = ['a==2 @ https://token@x.example/a.whl', 'b @ https://u:p@x.example/b@1.whl', 'c @ https://x.example/c@1.whl']
+      provider.send(:log_requirement_list_changes, 'File', new, old)
+      expect(messages.drop(1)).to eq(['+ b @ https://****@x.example/b@1.whl', '+ c @ https://x.example/c@1.whl',
+                                      '- --index-url https://****@x.example/simple',
+                                      '~ a==1 @ https://****@x.example/a.whl => a==2 @ https://****@x.example/a.whl'])
     end
   end
 

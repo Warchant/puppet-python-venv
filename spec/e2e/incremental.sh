@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end test of python_venv with incremental => true: real puppet, python and pip
+# End-to-end test of python_venv with incremental => true (the default): real puppet, python and pip
 # (needs network for PyPI).
 #
 #   docker run --rm -v "$PWD:/app" -w /app <image with puppet + python3-venv> spec/e2e/incremental.sh
@@ -27,8 +27,6 @@ apply() {
       ensure             => present,
       requirements_files => ['$REQ'],
       requirements       => ['wheel==0.43.0'],
-      atomic             => true,
-      incremental        => true,
       ${1:-}
     }" >"$LOG" 2>&1 || rc=$?
   echo "$rc"

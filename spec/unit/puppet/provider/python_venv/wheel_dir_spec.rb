@@ -16,7 +16,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   # pip_args for a call that uses wheel_dir only: no index of pip_args is left
   let(:local_args) { ['--timeout', '30', '--no-index', '--find-links', wheel_dir] }
   let(:resource_params) do
-    { path: venv, python_executable: '/usr/bin/python3', requirements_files: [req_file], pip_args: pip_args, wheel_dir: wheel_dir }
+    { path: venv, python_executable: '/usr/bin/python3', requirements_files: [req_file], pip_args: pip_args, wheel_dir: wheel_dir,
+      atomic: false }
   end
   let(:resource) { Puppet::Type.type(:python_venv).new(resource_params) }
   let(:provider) { described_class.new(resource) }

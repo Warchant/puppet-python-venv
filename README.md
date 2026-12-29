@@ -45,22 +45,22 @@ so the next run tries again.
 
 Where the new venv is built depends on `atomic`:
 
-| | `atomic => false` (default) | `atomic => true` |
+| | `atomic => true` (default) | `atomic => false` |
 |---|---|---|
-| Rebuild | delete the venv (marker first), build at the venv path | build in `.<name>.builds/<id>/` next to it, then switch the venv path (a symlink) with one `rename` and fsync the parent |
-| Disk space | one venv | two venvs during a rebuild |
-| During a rebuild | venv unavailable | old venv in use |
-| Failed rebuild / power loss | no venv until a later run succeeds | old venv stays active; the unfinished build is deleted on the next run |
-| Power loss during the switch | - | the old venv or the new one, never none: a symlink is replaced with one `rename`; a directory (the first switch) and the symlink exchange their names with one system call |
-| Power loss just after the switch | - | the next run removes the old venv and reports a change, so `notify` restarts the services |
+| Rebuild | build in `.<name>.builds/<id>/` next to it, then switch the venv path (a symlink) with one `rename` and fsync the parent | delete the venv (marker first), build at the venv path |
+| Disk space | two venvs during a rebuild | one venv |
+| During a rebuild | old venv in use | venv unavailable |
+| Failed rebuild / power loss | old venv stays active; the next run continues in the copy (see [Incremental upgrade](#incremental-upgrade-incremental--true)) or deletes the unfinished build | no venv until a later run succeeds |
+| Power loss during the switch | the old venv or the new one, never none: a symlink is replaced with one `rename`; a directory (the first switch) and the symlink exchange their names with one system call | - |
+| Power loss just after the switch | the next run removes the old venv and reports a change, so `notify` restarts the services | - |
 
 The exchange needs Linux 3.15 or newer on x86_64, arm64 or arm, and support in the file system
 (for example ext4, xfs, btrfs, f2fs, overlayfs, tmpfs). Without it, the directory is moved away
 first. If the run stops at that moment, the path is missing until the next run, which finishes
 the switch without network.
 
-Use `atomic => true` for venvs that must stay available and where the disk has room for a
-second copy. Changing `atomic` takes effect at the next rebuild, which converts the layout
+Use `atomic => false` only where the disk has no room for a second copy, and the venv can be
+unavailable. Changing `atomic` takes effect at the next rebuild, which converts the layout
 (and removes `.<name>.builds/` when switching back to `false`). Point applications at the
 venv path, never at a build directory: builds are deleted when replaced.
 
@@ -135,14 +135,16 @@ Notes:
   warning and uses the old one. pip 22.2 is the minimum.
 - With `incremental => true`, only the files of new and changed packages are stored. To build
   a venv from scratch without network, `wheel_dir` must have the files of all packages.
+- A requirement that is a URL (`name @ https://...`) is stored too, but pip always reads it from
+  its URL. Thus a build with such a requirement needs network.
 - Only one Puppet run at a time must use the directory.
 
 ### Incremental upgrade (`incremental => true`)
 
-A build from scratch downloads and installs every package again. With
-`atomic => true, incremental => true`, a change of requirements starts the new build as a
-copy of the active venv. pip then installs only the difference. The active venv is not
-modified, and the switch is the same single `rename`.
+A build from scratch downloads and installs every package again. With `incremental => true`
+(the default with `atomic => true`), a change of requirements starts the new build as a copy
+of the active venv. pip then installs only the difference. The active venv is not modified,
+and the switch is the same single `rename`.
 
 ```mermaid
 flowchart TD
@@ -179,9 +181,9 @@ flowchart TD
   installed in the copy.
 - **When the copy is not used.** The venv is built from scratch (next to the active one)
   when a requirement was removed, when a requirements file has `-r`, `-c`, `-e`, a URL or
-  a path, when pip options in a requirements file changed, when the interpreter or
-  `system_site_packages` changed, when the active venv fails sha256 verification, and when
-  the upgraded copy fails verification.
+  a path, when pip options in a requirements file changed, when the interpreter changed,
+  when the active venv has access to the system packages (an option of 0.1.x), when it
+  fails sha256 verification, and when the upgraded copy fails verification.
 - **Paths.** A venv contains its own absolute path. After the copy, the provider rewrites
   the shebang of each script in `bin/`, the `activate` scripts and `pyvenv.cfg`, and
   updates the `RECORD` row of each rewritten script. `verify => hash` then passes.
@@ -200,10 +202,9 @@ Limits of an incremental upgrade:
 Processes already running keep the modules they imported; restart them to use the new
 venv, for example with `notify => Service['myapp']` on the `python_venv` resource.
 
-Venvs created by 0.1.0 are verified and kept in place. With `atomic => true`, their first
-rebuild moves the directory out and puts the symlink in its place; this one-time migration
-takes two renames, so for a moment the venv path does not exist. Every rebuild after that
-is a single atomic rename.
+Venvs created by 0.1.0 are verified and kept in place. With `atomic => true`, the first
+rebuild of a venv directory exchanges it with the symlink. Every rebuild after that is a
+single atomic rename.
 
 On every run the marker is compared with the declared inputs and the interpreter, and
 the venv is checked according to `verify`:
@@ -236,21 +237,20 @@ In practice, your manifest is the source of truth for the venv content.
   active build in `.<name>.builds/` next to it; point applications at this path.
 - `ensure`: `present` (default) or `absent`.
 - `python_executable`: Python binary for venv creation. Default: `python3`.
-- `system_site_packages`: `true`/`false` (default `false`). if `true` - adds `--system-site-packages` flag to `pip install`
 - `requirements`: array of requirement specs (for example `['httpx==0.27.0']`).
 - `requirements_files`: array of absolute paths to requirements files.
 - `pip_args`: extra args appended to the `pip install` command for requirements.
 - `verify`: per-run check of installed files: `size` (default), `hash` or `none`.
   See [What "deterministic state" means here](#what-deterministic-state-means-here).
-- `atomic`: `false` (default) rebuilds in place; `true` builds next to the active venv and
-  switches atomically (needs space for two venvs).
+- `atomic`: `true` (default) builds next to the active venv and switches atomically (needs
+  space for two venvs); `false` rebuilds in place.
   See [What "deterministic state" means here](#what-deterministic-state-means-here).
 - `wheel_dir`: absolute path of a directory for package files. When set, packages are
   installed only from it, and missing files are downloaded into it with resume.
   See [Local package directory](#local-package-directory-wheel_dir).
-- `incremental`: `false` (default) starts every build from an empty venv. `true` (needs
-  `atomic => true`) starts the build as a copy of the active venv when requirements were
-  only added or changed, and continues a failed install at the next run.
+- `incremental`: `true` (default with `atomic => true`) starts the build as a copy of the
+  active venv when requirements were only added or changed, and continues a failed install at
+  the next run. `false` (default with `atomic => false`) starts every build from an empty venv.
   See [Incremental upgrade](#incremental-upgrade-incremental--true).
 - `combined`: `true` (default) installs all `requirements_files` and
   `requirements` with one `pip install`, so one resolver sees all of them. `false` runs
@@ -283,18 +283,16 @@ python_venv { '/opt/apps/myapp/.venv':
 
 ```puppet
 python_venv { '/opt/apps/myapp/.venv':
-  ensure               => present,
-  python_executable    => '/usr/bin/python3',
-  system_site_packages => false,
-  requirements_files   => [
+  ensure             => present,
+  python_executable  => '/usr/bin/python3',
+  requirements_files => [
     '/opt/apps/myapp/requirements/base.txt',
     '/opt/apps/myapp/requirements/prod.txt',
   ],
-  requirements         => [
+  requirements       => [
     'gunicorn==22.0.0',
     'uvicorn[standard]==0.30.6',
   ],
-  pip_args             => ['--no-cache-dir'],
 }
 ```
 
@@ -331,8 +329,6 @@ python_venv { '/opt/apps/myapp/.venv':
   requirements_files => ['/opt/apps/myapp/requirements.txt'],
   pip_args           => ['--extra-index-url', 'https://pkgs.example/simple'],
   wheel_dir          => '/opt/whls',
-  atomic             => true,
-  incremental        => true,
 }
 ```
 

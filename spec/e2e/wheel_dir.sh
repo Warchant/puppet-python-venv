@@ -20,6 +20,8 @@ FAIL=0
 # An index that refuses connections: a run that passes with it used no network
 NO_NETWORK="pip_args => ['--index-url', 'http://127.0.0.1:9/simple', '--retries', '0', '--timeout', '2'],"
 
+MODE='atomic => false,'
+
 # apply [extra attributes]; prints the detailed exit code
 apply() {
   local rc=0
@@ -29,6 +31,7 @@ apply() {
       requirements_files => ['$REQ'],
       requirements       => ['wheel==0.43.0'],
       wheel_dir          => '$WHLS',
+      $MODE
       ${1:-}
     }" >"$LOG" 2>&1 || rc=$?
   echo "$rc"
@@ -83,14 +86,15 @@ check '  ... the file is complete again' "$(python3 -c "import zipfile,sys; prin
 check '  ... and installed' "$(six_version)" 1.17.0
 echo "       (first run after the damage: exit code $RC1)"
 
-# --- together with atomic and incremental ----------------------------------------
+# --- together with atomic and incremental, which are the defaults ------------------
+MODE=''
 rm -rf "$VENV"
-check 'atomic + incremental: fresh install without network' "$(apply "atomic => true, incremental => true, $NO_NETWORK")" 2
+check 'atomic + incremental: fresh install without network' "$(apply "$NO_NETWORK")" 2
 printf 'six==1.17.0\nidna==3.7\n' > "$REQ"
-check '  ... added requirement is downloaded and installed in a copy' "$(apply 'atomic => true, incremental => true,')" 2
+check '  ... added requirement is downloaded and installed in a copy' "$(apply)" 2
 check '  ... one file was downloaded' "$(log_has 'downloaded 1 files.*idna-3.7')" yes
 check '  ... in a copy' "$(log_has 'upgrading a copy')" yes
-check '  ... next run is a no-op' "$(apply 'atomic => true, incremental => true, verify => hash,')" 0
+check '  ... next run is a no-op' "$(apply 'verify => hash,')" 0
 
 # --- a package that has only a source archive ------------------------------------
 # Made here, so the test does not depend on a package on PyPI. pip takes `setuptools`

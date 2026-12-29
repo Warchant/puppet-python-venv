@@ -10,10 +10,9 @@ Puppet::Type.newtype(:python_venv) do
 
     @example Basic usage
       python_venv { '/opt/myapp/venv':
-        ensure             => present,
-        python_executable  => '/usr/bin/python3',
-        system_site_packages => true,
-        requirements       => ['requests==2.28.1', 'flask==2.2.2'],
+        ensure            => present,
+        python_executable => '/usr/bin/python3',
+        requirements      => ['requests==2.28.1', 'flask==2.2.2'],
       }
 
     @example With requirements.txt
@@ -46,23 +45,6 @@ Puppet::Type.newtype(:python_venv) do
     validate do |value|
       unless value.is_a?(String) && !value.empty?
         raise ArgumentError, "Python executable must be a non-empty string, got: #{value.inspect}"
-      end
-    end
-  end
-
-  newparam(:system_site_packages) do
-    desc 'Whether to give the virtual environment access to system site packages.'
-    newvalues(:true, :false, true, false)
-    defaultto :false
-
-    munge do |value|
-      case value
-      when :true, 'true', true
-        true
-      when :false, 'false', false
-        false
-      else
-        raise ArgumentError, "Invalid value for system_site_packages: #{value.inspect}"
       end
     end
   end
@@ -142,18 +124,18 @@ Puppet::Type.newtype(:python_venv) do
   newparam(:atomic) do
     desc <<-DESC
       How the venv is replaced when it has to be rebuilt.
-      * `false` (default): delete the venv and build it again in place. Needs disk space
-        for one venv; the venv is unavailable during the rebuild, and stays unavailable
-        if the rebuild fails, until a later run succeeds.
-      * `true`: build the new venv next to the active one and switch to it atomically
-        (`path` becomes a symlink to the active build). Applications see the old venv or
-        the new one, never a partial one, and a failed rebuild keeps the old venv. Needs
-        disk space for two venvs during a rebuild.
+      * `true` (default): build the new venv next to the active one and switch to it
+        atomically (`path` becomes a symlink to the active build). Applications see the old
+        venv or the new one, never a partial one, and a failed rebuild keeps the old venv.
+        Needs disk space for two venvs during a rebuild.
+      * `false`: delete the venv and build it again in place. Needs disk space for one
+        venv; the venv is unavailable during the rebuild, and stays unavailable if the
+        rebuild fails, until a later run succeeds.
       Changing it takes effect at the next rebuild.
     DESC
 
     newvalues(:true, :false, true, false)
-    defaultto :false
+    defaultto :true
 
     munge do |value|
       case value
@@ -195,8 +177,9 @@ Puppet::Type.newtype(:python_venv) do
 
   newparam(:incremental) do
     desc <<-DESC
-      How a new build starts when requirements change. Needs `atomic => true`.
-      * `false` (default): every build starts from an empty venv.
+      How a new build starts when requirements change. Needs `atomic => true`. The default is
+      the value of `atomic`.
+      * `false`: every build starts from an empty venv.
       * `true`: when requirements were only added or changed, the new build starts as a
         copy of the active venv, and pip installs only the difference. The active venv
         is not modified; the switch is the same as with `atomic => true`. If pip fails
@@ -207,14 +190,15 @@ Puppet::Type.newtype(:python_venv) do
         scratch. With `wheel_dir`, a failed download is not such an install. A kept copy
         uses the disk space of a second venv.
       A build from scratch is also used when a requirement was removed, when a
-      requirements file has `-r`, `-c`, `-e`, a URL or a path, when the interpreter or
-      `system_site_packages` changed, and when the active venv fails verification.
+      requirements file has `-r`, `-c`, `-e`, a URL or a path, when the interpreter
+      changed, and when the active venv fails verification.
       A package that is only a dependency of a changed package stays installed, even if
       the new version does not need it. A requirement without a version is not upgraded.
     DESC
 
     newvalues(:true, :false, true, false)
-    defaultto :false
+    # `atomic` is declared before this parameter, so it has its value here
+    defaultto { @resource[:atomic] ? :true : :false }
 
     munge do |value|
       case value
