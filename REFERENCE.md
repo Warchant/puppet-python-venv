@@ -88,7 +88,8 @@ How the venv is replaced when it has to be rebuilt.
 * `false`: delete the venv and build it again in place. Needs disk space for one
   venv; the venv is unavailable during the rebuild, and stays unavailable if the
   rebuild fails, until a later run succeeds.
-Changing it takes effect at the next rebuild.
+Changing it takes effect at the next rebuild. A `path` that is a mount point cannot
+become a symlink: use `false` for it.
 
 Default value: `true`
 
@@ -109,8 +110,10 @@ the value of `atomic`.
   scratch. With `wheel_dir`, a failed download is not such an install. A kept copy
   uses the disk space of a second venv.
 A build from scratch is also used when a requirement was removed, when a
-requirements file has `-r`, `-c`, `-e`, a URL or a path, when the interpreter or
-`system_site_packages` changed, and when the active venv fails verification.
+requirements file has `-r`, `-c`, `-e`, a URL or a path, when a marker changed, when
+a hash changed and the version did not, when the interpreter or
+`system_site_packages` changed, and when the active venv fails verification or its
+packages are not those of the last commit.
 A package that is only a dependency of a changed package stays installed, even if
 the new version does not need it. A requirement without a version is not upgraded.
 
@@ -206,6 +209,8 @@ the provider fills it before each install:
 Several `python_venv` resources can share one directory. Files are never deleted.
 The download uses the login of the index from the same places as pip: the URLs in
 `pip_args` and in the pip configuration, and `.netrc`.
-For a source archive, a wheel is built once and stored in the directory. This is not
-possible when a requirements file has hashes: then the directory must have the build
-requirements (for example `setuptools`). Needs pip 22.2 or newer in the venv.
+The download does not read `--trusted-host`, `cert` of the pip configuration, or
+index options in a requirements file: put the sources and `--cert` in `pip_args`.
+For a source archive, a wheel is built once and stored in `<wheel_dir>/.built/`. This
+is not possible when a requirements file has hashes: then the directory must have the
+build requirements (for example `setuptools`). Needs pip 22.2 or newer in the venv.

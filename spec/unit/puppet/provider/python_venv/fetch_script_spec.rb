@@ -874,6 +874,14 @@ server.serve_forever()
       expect(find_pip).to include('ok' => true, 'downloaded' => [], 'present' => [])
     end
 
+    it 'asks no index when the user turned the indexes off' do
+      index_page({ '26.0' => '' })
+      expect(find_pip(env: { 'PYTHON_VENV_NO_INDEX' => '1' })).to include('ok' => true, 'downloaded' => [], 'present' => [])
+      expect(find_pip(env: { 'PIP_NO_INDEX' => '1' })).to include('ok' => true, 'downloaded' => [], 'present' => [])
+      expect(requests).to be_empty
+      expect(find_pip).to include('downloaded' => [pip_file('26.0')])
+    end
+
     it 'stores nothing, without an error, when the index has no pip for this python, or is a directory' do
       index_page({ '26.0' => 'data-requires-python="&gt;=3.99"' })
       expect(find_pip).to include('ok' => true, 'downloaded' => [])

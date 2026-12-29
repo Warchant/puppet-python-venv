@@ -101,7 +101,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         end
       end
       result = answer(cmd)
-      raise Puppet::ExecutionFailure, "#{cmd.first(3).join(' ')} failed" if opts[:failonfail] && result.exitstatus != 0
+      # As Puppet does, the message has the complete command
+      raise Puppet::ExecutionFailure, "Execution of '#{(cmd - [described_class::FETCH_SCRIPT]).join(' ')}' failed" if opts[:failonfail] && result.exitstatus != 0
       result
     end
   end
@@ -247,10 +248,46 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
 
       it 'gives the sources to the fetch step in the environment, not on the command line' do
         provider.create
-        sources = ['--index-url', 'https://u:secret@a.example/simple', '--extra-index-url=https://b.example/x', '-f', '/srv/pkgs']
+        sources = ['--index-url', 'https://u:secret@a.example/simple', '--extra-index-url', 'https://b.example/x', '--find-links', '/srv/pkgs']
         # combine: a warning on stderr must not get into the JSON on stdout
         expect(fetch_options).to eq([{ failonfail: false, combine: false, custom_environment: { 'PYTHON_VENV_SOURCES' => JSON.generate(sources) } }])
         expect(steps.find { |c| kind(c) == :fetch }.join(' ')).not_to include('secret')
+      end
+    end
+
+    context 'with package sources in the other forms that pip accepts' do
+      let(:pip_args) { ['-ihttps://u:secret@a.example/simple', '--extra-index', 'https://b.example/x', '-f/srv/pkgs', '--pre', '--find-link=/srv/more'] }
+
+      it 'gives them all to the fetch step, with full option names' do
+        provider.create
+        sources = ['--index-url', 'https://u:secret@a.example/simple', '--extra-index-url', 'https://b.example/x', '--find-links', '/srv/pkgs',
+                   '--find-links', '/srv/more']
+        expect(fetch_options.first[:custom_environment]).to eq('PYTHON_VENV_SOURCES' => JSON.generate(sources))
+      end
+
+      it 'installs from wheel_dir only' do
+        provider.create
+        expect(steps.last).to eq([pip, 'install', '-r', req_file, '--pre', '--no-index', '--find-links', wheel_dir])
+      end
+    end
+
+    context 'with --no-index in pip_args' do
+      let(:pip_args) { ['--no-index', '--find-links', 'https://pkgs.example/'] }
+
+      it 'tells the fetch step, so it asks no index for pip' do
+        provider.create
+        expect(fetch_options.first[:custom_environment]).to include('PYTHON_VENV_NO_INDEX' => '1')
+      end
+
+      context 'when pip is old, and no pip is in wheel_dir' do
+        let(:pip_wheel) { nil }
+        let(:pip_version) { 'pip 25.2 from /somewhere (python 3.11)' }
+
+        it 'warns and continues with the old pip' do
+          expect(Puppet).to receive(:warning).with(%r{no pip 25\.3 or newer for this python}).once
+          expect { provider.create }.not_to raise_error
+          expect(commands.none? { |c| c.include?('--upgrade') }).to be true
+        end
       end
     end
 
@@ -258,6 +295,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       let(:fetch_result) { super().merge('sources' => ['src-1.0.tar.gz']) }
       let(:pip_args) { ['--index-url', 'https://mirror.example/simple', '--force-reinstall', '--cert=/etc/ca.pem'] }
       let(:build_dir) { File.join(wheel_dir, '.incoming', 'build') }
+      let(:built_dir) { File.join(wheel_dir, '.built') }
 
       it 'builds a wheel with the index, stores it, and installs from wheel_dir only' do
         provider.create
@@ -265,18 +303,47 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         # `pip wheel` does not know --force-reinstall
         expect(steps[3]).to eq([pip, 'wheel', '--quiet', '--no-deps', '--wheel-dir', build_dir, '--index-url', 'https://mirror.example/simple',
                                 '--cert=/etc/ca.pem', '--find-links', wheel_dir, File.join(wheel_dir, 'src-1.0.tar.gz')])
-        expect(File.read(File.join(wheel_dir, 'src-1.0-py3-none-any.whl'))).to eq('wheel')
-        expect(File.stat(File.join(wheel_dir, 'src-1.0-py3-none-any.whl')).mode & 0o777).to eq(0o644)
+        # Not in wheel_dir itself: an install with hashes would take the wheel, and its hash is another one
+        expect(File.read(File.join(built_dir, 'src-1.0-py3-none-any.whl'))).to eq('wheel')
+        expect(File.stat(File.join(built_dir, 'src-1.0-py3-none-any.whl')).mode & 0o777).to eq(0o644)
+        expect(File.exist?(File.join(wheel_dir, 'src-1.0-py3-none-any.whl'))).to be false
         expect(File.exist?(build_dir)).to be false
+        expect(steps.last).to eq([pip, 'install', '-r', req_file, '--force-reinstall', '--cert=/etc/ca.pem', '--no-index', '--find-links', wheel_dir,
+                                  '--find-links', built_dir])
+      end
+
+      it 'does not use the built wheels when a requirements file has hashes' do
+        FileUtils.mkdir_p(built_dir)
+        File.write(req_file, "src==1.0 --hash=sha256:#{'a' * 64}\n")
+        provider.create
+        expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_fast, :fetch, :install])
+        expect(steps.none? { |c| c.include?(built_dir) }).to be true
+      end
+
+      context 'with --no-index and a login in pip_args' do
+        let(:pip_args) { ['--no-index', '--find-links', 'https://u:secret@pkgs.example/'] }
+
+        it 'builds without an index too' do
+          provider.create
+          expect(steps[3]).to include('--no-index')
+        end
+
+        it 'does not show the login when the build fails' do
+          allow(self).to receive(:build_ok).and_return(false)
+          expect { provider.create }.to raise_error(described_class::DownloadError) { |e|
+            expect(e.message).to include('https://****@pkgs.example/')
+            expect(e.message).not_to include('secret')
+          }
+        end
       end
 
       it 'writes the wheel to the disk before it gets its name, and then the directory' do
         built = File.join(build_dir, 'src-1.0-py3-none-any.whl')
-        target = File.join(wheel_dir, 'src-1.0-py3-none-any.whl')
+        target = File.join(built_dir, 'src-1.0-py3-none-any.whl')
         allow(File).to receive(:open).and_call_original
         allow(provider).to receive(:fsync_dir).and_call_original
         expect(File).to receive(:open).with(built, File::RDONLY) { expect(File.exist?(target)).to be false }
-        expect(provider).to receive(:fsync_dir).with(wheel_dir) { expect(File.exist?(target)).to be true }
+        expect(provider).to receive(:fsync_dir).with(built_dir) { expect(File.exist?(target)).to be true }
         provider.create
       end
 
@@ -297,7 +364,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         FileUtils.mkdir_p(build_dir)
         File.write(File.join(build_dir, 'aaa-0.1-py3-none-any.whl'), 'partial')
         provider.create
-        expect(Dir.children(wheel_dir).sort).to eq(['.incoming', pip_wheel, 'src-1.0-py3-none-any.whl'])
+        expect(Dir.children(wheel_dir).sort).to eq(['.built', '.incoming', pip_wheel])
+        expect(Dir.children(built_dir)).to eq(['src-1.0-py3-none-any.whl'])
       end
 
       context 'when the build fails' do
@@ -425,6 +493,20 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
             expect(commands.none? { |c| c.include?('--report') }).to be true
           end
         end
+      end
+    end
+
+    context 'when it is too old for wheel_dir, and wheel_dir has a pip' do
+      let(:in_wheel_dir) { true }
+
+      before(:each) do
+        allow(self).to receive(:pip_version) { (commands.count(upgrade) >= 2) ? 'pip 26.3 from /x' : 'pip 22.0.4 from /x' }
+      end
+
+      it 'takes that pip, and does not ask the index' do
+        provider.create
+        expect(commands.none? { |c| c.include?('--pip') }).to be true
+        expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :install])
       end
     end
 

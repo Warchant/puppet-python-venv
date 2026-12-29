@@ -488,6 +488,31 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(build_dirs).not_to include('interrupted')
     end
 
+    it 'does not touch the files of a venv with a name that starts with its link name' do
+      other_builds = File.join(tmpdir, '.venv.link.blue.builds')
+      FileUtils.mkdir_p(File.join(other_builds, 'active'))
+      File.write(File.join(tmpdir, '.venv.link.notes'), 'x')
+      File.symlink('.venv.builds/x', File.join(tmpdir, '.venv.link.123'))
+      provider.create
+      expect(provider.send(:leftovers)).to eq([])
+      expect(File.directory?(File.join(other_builds, 'active'))).to be true
+      expect(File.exist?(File.join(tmpdir, '.venv.link.notes'))).to be true
+      expect(File.symlink?(File.join(tmpdir, '.venv.link.123'))).to be false
+    end
+
+    context 'with a path that is not in its shortest form' do
+      # File.dirname removes a double slash only at the end, so it is in the middle here
+      let(:resource_params) { super().merge(path: venv.sub('/python_venv_spec', '//python_venv_spec')) }
+
+      it 'keeps the active build' do
+        provider.create
+        expect(provider.send(:active_build)).to eq(build_dirs.first)
+        expect(build_dirs.size).to eq(1)
+        expect(File.exist?(File.join(venv, 'bin', 'python'))).to be true
+        expect(provider.send(:leftovers)).to eq([])
+      end
+    end
+
     it 'moves a venv directory created by 0.1.0 out of the way and deletes it' do
       make_venv(venv)
       File.write(File.join(venv, 'stale'), 'x')

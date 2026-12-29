@@ -76,7 +76,8 @@ With `atomic => true`, an update needs space for a second venv until it is compl
   complete files in `wheel_dir` stay, and the part file is deleted.
 
 Use `atomic => false` only where the disk has no room for a second copy, and the venv can be
-unavailable. Changing `atomic` takes effect at the next rebuild, which converts the layout
+unavailable. Use it also when `path` is a mount point (a volume, a tmpfs): such a directory
+cannot become a symlink, and with `atomic => true` the run fails before the build. Changing `atomic` takes effect at the next rebuild, which converts the layout
 (and removes `.<name>.builds/` when switching back to `false`). Point applications at the
 venv path, never at a build directory: builds are deleted when replaced.
 
@@ -135,16 +136,24 @@ Notes:
   They are used for resolution only. For the install, the provider removes every source
   from `pip_args` and adds `--no-index --find-links <wheel_dir>`.
 - The download uses `HTTPS_PROXY`/`HTTP_PROXY` from the environment and the CA file of
-  `--cert` in `pip_args`.
+  `--cert` in `pip_args`. It does not read other TLS settings of pip: `--trusted-host`,
+  `cert` in the pip configuration and `PIP_CERT`. For an index with a private CA, set
+  `--cert` in `pip_args`. An index that needs `--trusted-host` cannot be used with `wheel_dir`.
+- The download reads the package sources from `pip_args` and from the pip configuration
+  only. It does not read `--index-url`, `--extra-index-url` or `--find-links` lines in a
+  requirements file, so a login in such a line is not used. Put these sources in `pip_args`.
+- With `--no-index` in `pip_args` (or in the pip configuration), the provider asks no index
+  for a newer pip. Put a pip wheel in `wheel_dir` if the venv needs a newer one.
 - An index that needs a login: the download takes the login from the same places as pip,
   which are the URLs in `pip_args`, the URLs in the pip configuration (`pip config list`)
   and `.netrc`. It sends a login only to the scheme, host and port that the login is for,
   also after a redirect. pip keyrings and client certificates are not supported.
 - A source archive (`.tar.gz`) is stored, and then a wheel is built from it once and stored
-  too. The build takes its requirements (for example `setuptools`) from the index. A later
-  install uses the wheel, without network and without a build.
+  in `<wheel_dir>/.built/`. The build takes its requirements (for example `setuptools`) from
+  the index. A later install uses the wheel, without network and without a build.
 - With `--hash` in a requirements file, no wheel is built, because the hash is for the source
-  archive. Then `wheel_dir` must have the build requirements. Prefer wheels.
+  archive. Then `wheel_dir` must have the build requirements. Prefer wheels. Such an install
+  does not use `.built/`: a wheel that another venv built there has no hash in the file.
 - pip before 25.3 downloads whole files to resolve requirements, and cannot continue such a
   download. Thus the provider renews an older pip in the venv before it uses the index. It
   downloads the newest pip for the python of the venv in the same way as other files, and
@@ -199,9 +208,11 @@ flowchart TD
   installed in the copy.
 - **When the copy is not used.** The venv is built from scratch (next to the active one)
   when a requirement was removed, when a requirements file has `-r`, `-c`, `-e`, a URL or
-  a path, when pip options in a requirements file changed, when the interpreter or
-  `system_site_packages` changed, when the active venv fails sha256 verification, and when
-  the upgraded copy fails verification.
+  a path, when pip options in a requirements file changed, when the marker of a requirement
+  changed, when a hash changed and the version did not, when the interpreter or
+  `system_site_packages` changed, when the active venv fails sha256 verification or its
+  packages are not those of the last commit (for example after a `pip install` by hand),
+  and when the upgraded copy fails verification.
 - **Paths.** A venv contains its own absolute path. After the copy, the provider rewrites
   the shebang of each script in `bin/`, the `activate` scripts and `pyvenv.cfg`, and
   updates the `RECORD` row of each rewritten script. `verify => hash` then passes.

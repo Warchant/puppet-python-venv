@@ -118,7 +118,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
                                ['cp', '-a', old, "#{new}.copying"],
                                [File.join("#{new}.copying", 'bin', 'python'), '-I', '-c', described_class::RELOCATE_SCRIPT,
                                 "#{new}.copying", old, new],
-                               [File.join(new, 'bin', 'python'), '-m', 'pip', 'install', '-r', req_file,
+                               [File.join(new, 'bin', 'python'), '-I', '-m', 'pip', 'install', '-r', req_file,
                                 '-r', File.join(new, '.individual_requirements.txt')],
                                ['sync', '-f', new],
                              ])
@@ -133,7 +133,41 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     it 'never installs through a script in bin/ (its shebang can point at the active venv)' do
       provider.sync_requirements
       installs = commands.select { |c| pip_install?(c) }
-      expect(installs.map { |c| c[0..2] }).to eq([[File.join(builds, active, 'bin', 'python'), '-m', 'pip']])
+      # -I: without it, `-m pip` takes a pip.py from the current directory
+      expect(installs.map { |c| c[0..3] }).to eq([[File.join(builds, active, 'bin', 'python'), '-I', '-m', 'pip']])
+    end
+
+    it 'builds from scratch when the active venv has a package that the marker does not have' do
+      verifier_results.replace([verifier_ok.merge('distributions' => ['debugpy==1.8.0', 'six==1.16.0']), verifier_ok])
+      expect(Puppet).to receive(:notice).with(%r{no incremental upgrade \(installed distributions of the active venv differ})
+      allow(Puppet).to receive(:notice)
+      provider.sync_requirements
+      expect(from_scratch?).to be true
+      expect(commands.none? { |c| c.first == 'cp' }).to be true
+    end
+
+    it 'builds from scratch when the interpreter of the active venv is not the committed one' do
+      verifier_results.replace([verifier_ok.merge('python' => '3.12'), verifier_ok])
+      provider.sync_requirements
+      expect(from_scratch?).to be true
+    end
+
+    it 'builds from scratch when a file of an egg-info package has another size' do
+      verifier_results.replace([verifier_ok.merge('unhashed' => { 'lib/old.py' => 3 }), verifier_ok])
+      provider.sync_requirements
+      expect(from_scratch?).to be true
+    end
+
+    it 'fails before the build when the venv directory is a mount point' do
+      File.delete(venv)
+      FileUtils.mv(File.join(builds, build_dirs.first), venv)
+      mounted = instance_double(File::Stat, dev: 1, ino: 2)
+      parent = instance_double(File::Stat, dev: 9, ino: 3)
+      allow(File).to receive(:stat).and_call_original
+      allow(File).to receive(:stat).with(venv).and_return(mounted)
+      allow(File).to receive(:stat).with(tmpdir).and_return(parent)
+      expect { provider.sync_requirements }.to raise_error(Puppet::Error, %r{is a mount point.*atomic => false})
+      expect(commands).to be_empty
     end
 
     it 'removes the commit marker from the copy before it installs' do
@@ -417,7 +451,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
 
     it 'is upgraded in a copy, with its own path as the old path' do
-      write_marker('format' => 2, 'inputs' => provider.calculate_expected_state, 'interpreter' => { 'base_executable' => base_python })
+      write_marker('format' => 2, 'inputs' => provider.calculate_expected_state, 'distributions' => verifier_ok['distributions'],
+                   'interpreter' => { 'base_executable' => base_python, 'python' => verifier_ok['python'], 'executable' => verifier_ok['executable'] })
       provider.sync_requirements
       expect(commands[0]).to eq(['cp', '-a', venv, "#{File.join(builds, active)}.copying"])
       expect(commands[1].last(3)).to eq(["#{File.join(builds, active)}.copying", venv, File.join(builds, active)])
@@ -594,8 +629,10 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       ['a version changes', ['six==1.16.0'], ['six==1.17.0']],
       ['a requirement is added', ['six==1.16.0'], ['idna==3.7', 'six==1.16.0']],
       ['a name is written in another form', ['My_Pkg.Name==1'], ['my-pkg-name==2']],
-      ['extras and markers change', ['uvicorn[standard]==0.30.6'], ['uvicorn==0.31.0 ; python_version >= "3.9"']],
-      ['hashes change', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.17.0 \\', '--hash=sha256:bbb']],
+      ['extras change', ['uvicorn[standard]==0.30.6'], ['uvicorn==0.31.0']],
+      ['a version changes and the marker stays', ['six==1.16.0 ; python_version >= "3.9"'], ['six==1.17.0;python_version>="3.9"']],
+      ['hashes change with the version', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.17.0 \\', '--hash=sha256:bbb']],
+      ['a hash is added', ['six==1.16.0 --hash=sha256:aaa'], ['six==1.16.0 --hash=sha256:aaa --hash=sha256:bbb']],
       ['the same pip options stay', ['--index-url https://mirror.example/simple', 'six==1.16.0'],
        ['--index-url https://mirror.example/simple', 'six==1.17.0']],
     ].each do |description, old, new|
@@ -605,6 +642,11 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
 
     [
+      # pip says "already satisfied" for the first four, so a copy would not get what a new venv gets
+      ['a marker changes', ['six==1.16.0 ; python_version < "3.12"'], ['six==1.16.0 ; python_version < "3"'], %r{marker of a requirement changed: six}],
+      ['a marker is added', ['idna==3.7', 'six==1.16.0'], ['idna==3.8', 'six==1.16.0 ; sys_platform == "win32"'], %r{marker of a requirement changed: six}],
+      ['a hash changes and the version stays', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.16.0 \\', '--hash=sha256:bbb'], %r{hash of a requirement changed}],
+      ['a hash on the same line changes', ['six==1.16.0 --hash=sha256:aaa'], ['six==1.16.0 --hash=sha256:bbb'], %r{hash of a requirement changed}],
       ['a requirement is removed', ['idna==3.7', 'six==1.16.0'], ['six==1.16.0'], %r{removed: idna}],
       ['a requirement is replaced', ['six==1.16.0'], ['idna==3.7'], %r{removed: six}],
       ['a pip option changes', ['--index-url https://a.example/simple', 'six==1'], ['six==2'], %r{pip options}],

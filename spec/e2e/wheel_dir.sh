@@ -107,7 +107,7 @@ printf 'Metadata-Version: 1.0\nName: srconly\nVersion: 1.0\n' > "$WORK/src/PKG-I
 tar -C "$WORK" --transform 's,^src,srconly-1.0,' -czf "$WORK/private/srconly-1.0.tar.gz" src
 echo 'srconly==1.0' > "$REQ"
 check 'source archive: install changes' "$(apply "pip_args => ['--find-links', '$WORK/private'],")" 2
-check '  ... a wheel was built in the directory' "$(ls "$WHLS" | grep -c '^srconly-1.0-py3-none-any.whl$')" 1
+check '  ... a wheel was built in .built/ of the directory' "$(ls "$WHLS/.built" | grep -c '^srconly-1.0-py3-none-any.whl$')" 1
 check '  ... no build directory is left' "$(parts)" 0
 rm "$VENV/.requirements_state"
 check '  ... a rebuild needs no network and no build' "$(apply "$NO_NETWORK")" 2

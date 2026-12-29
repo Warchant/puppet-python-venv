@@ -240,7 +240,7 @@ sys.exit(0 if result['ok'] else 1)
   # Stdlib only, Python 3.5+ syntax. argv: <venv dir> <old venv path> <new venv path>.
   # Prints one JSON object; exit 0 only when ok.
   const_set(:RELOCATE_SCRIPT, <<-'PYTHON')
-import base64, csv, hashlib, io, json, os, shutil, sys
+import base64, csv, hashlib, io, json, os, re, shutil, sys
 
 
 def replace_file(path, data):
@@ -257,7 +257,8 @@ def rewrite(path, src, dst, whole):
     with open(path, 'rb') as f:
         data = f.read()
     if whole:
-        new = data.replace(src, dst)
+        # Only where the path ends: /opt/py must not change /opt/python3.11
+        new = re.sub(re.escape(src) + br'(?![\w.+-])', lambda m: dst, data)
     else:
         # pip writes one shebang line, or for a long path a /bin/sh line and an exec line
         lines = data.split(b'\n', 2)
@@ -525,6 +526,18 @@ def pip_sources():
     return parse_pip_args(args) + parse_pip_config(pip_output('config', 'list'))
 
 
+def no_index():
+    """Did the user turn the indexes off? `--no-index` in pip_args, PIP_NO_INDEX, or the pip configuration."""
+    on = ('1', 'true', 'yes', 'on')
+    if os.environ.get('PYTHON_VENV_NO_INDEX') or os.environ.get('PIP_NO_INDEX', '').strip().lower() in on:
+        return True
+    for line in pip_output('config', 'list').splitlines():
+        key, _, value = line.partition('=')
+        if key.partition('.')[2] == 'no-index' and value.strip().strip('\'"').lower() in on:
+            return True
+    return False
+
+
 class Links(HTMLParser):
     """The links of an index page (PEP 503), as dicts of their attributes."""
 
@@ -597,6 +610,8 @@ def read_page(opener, url, attempts, base):
 def find_pip(opener, sources, attempts, base):
     """The report entry for the newest pip on the indexes of pip, or None. An index without
     pip is normal; an error counts only when no index has pip."""
+    if no_index():
+        return None
     index = [url for option, url in sources if option == 'index-url'][:1] or [PYPI]
     pages = [without_login(url).rstrip('/') + '/pip/' for url in index + [url for option, url in sources if option == 'extra-index-url']]
     found, errors = [], []
@@ -1140,6 +1155,13 @@ sys.exit(0 if result['ok'] else 1)
     removed = old[:names] - new[:names]
     return "requirements were removed: #{removed.sort.join(', ')}" unless removed.empty?
 
+    # pip says "already satisfied" for these and changes nothing, but a new venv would differ
+    markers = old[:markers].select { |name, marker| new[:markers].key?(name) && new[:markers][name] != marker }.keys
+    return "the marker of a requirement changed: #{markers.sort.join(', ')}" unless markers.empty?
+    if (old[:lines] - new[:lines]).empty? && !(old[:hashes] - new[:hashes]).empty?
+      return 'the hash of a requirement changed, and its version did not'
+    end
+
     # 0.1.x wrote an empty list for a file that is not UTF-8, so it can be wrong
     return 'the committed state has an empty requirements list' if old_inputs.any? { |k, v| k.start_with?('file_list:') && Array(v).empty? }
 
@@ -1153,8 +1175,9 @@ sys.exit(0 if result['ok'] else 1)
   def classify_requirements(inputs)
     lines = inputs.select { |k, _| k.start_with?('file_list:') || k == 'individual_requirements_list' }
                   .values.flatten.grep(String).flat_map { |l| l.split(self.class::LINE_END) }.map(&:strip).reject(&:empty?)
-    result = { names: Set.new, options: Set.new, opaque: Set.new }
+    result = { names: Set.new, options: Set.new, opaque: Set.new, markers: {}, hashes: Set.new, lines: Set.new }
     lines.each do |line|
+      result[:hashes].merge(line.scan(%r{--hash[=\s]\s*(\S+)}).flatten)
       next if line.start_with?('--hash') || line == '\\'
 
       if line.start_with?('-')
@@ -1164,7 +1187,12 @@ sys.exit(0 if result['ok'] else 1)
         result[:opaque] << line
       else
         name = line.split(%r{[\s;@\[=<>!~\\]}, 2).first.to_s.downcase.gsub(%r{[-_.]+}, '-')
-        name.empty? ? (result[:opaque] << line) : (result[:names] << name)
+        next result[:opaque] << line if name.empty?
+
+        result[:names] << name
+        requirement = line.sub(%r{\s--hash.*\z}, '').sub(%r{\s*\\\z}, '')
+        result[:lines] << requirement.gsub(%r{\s+}, '')
+        result[:markers][name] = requirement.split(';', 2)[1].to_s.gsub(%r{\s+}, '')
       end
     end
     result
@@ -1272,6 +1300,7 @@ sys.exit(0 if result['ok'] else 1)
     base_python = resolved_base_python
 
     if resource[:atomic]
+      require_switchable
       staging = incremental_staging(reason, expected, base_python)
       remove_stale_builds(keep: staging && File.basename(staging))
       dir = staging && upgrade_in_copy(staging, expected, base_python)
@@ -1295,6 +1324,19 @@ sys.exit(0 if result['ok'] else 1)
     end
     @out_of_sync_reason = nil
     Puppet.info("Python venv #{venv_path}: #{dir} built, flushed to disk and verified")
+  end
+
+  # atomic => true must rename the venv directory once, to put a symlink at its path. A
+  # mount point cannot be renamed. Fail before the build, not after it at each run.
+  def require_switchable
+    return unless File.directory?(venv_path) && !File.symlink?(venv_path)
+
+    inside = File.stat(venv_path)
+    outside = File.stat(File.dirname(venv_path))
+    return unless inside.dev != outside.dev || inside.ino == outside.ino
+
+    raise Puppet::Error, "#{venv_path} is a mount point: it cannot become a symlink to a build. Set `atomic => false` " \
+                         'for this venv, or mount the file system one directory higher'
   end
 
   # The directory for an upgrade in a copy of the active venv, or nil when the venv must
@@ -1364,9 +1406,10 @@ sys.exit(0 if result['ok'] else 1)
   end
 
   # Always through `bin/python -m pip`, never through a script in bin/: a script with a
-  # shebang that was not rewritten would change the active venv.
+  # shebang that was not rewritten would change the active venv. `-I`: without it, `-m` puts
+  # the current directory first on the module path.
   def copy_pip(staging)
-    [File.join(staging, 'bin', 'python'), '-m', 'pip']
+    [File.join(staging, 'bin', 'python'), '-I', '-m', 'pip']
   end
 
   # The block runs before each pip install.
@@ -1417,6 +1460,11 @@ sys.exit(0 if result['ok'] else 1)
       Puppet.notice("Python venv #{venv_path}: no incremental upgrade (active venv failed verification: #{format_errors(result)})")
       return false
     end
+    drift = active_drift(result)
+    if drift
+      Puppet.notice("Python venv #{venv_path}: no incremental upgrade (#{drift})")
+      return false
+    end
 
     source = active_venv_dir
     tmp = "#{staging}.copying"
@@ -1435,6 +1483,23 @@ sys.exit(0 if result['ok'] else 1)
       remove_failed_copy(tmp)
       false
     end
+  end
+
+  # What differs between the active venv and its commit marker, or nil. A copy would keep a
+  # package that was installed or changed by hand, and the new marker would accept it.
+  # A marker of 0.1.0 has no such data.
+  def active_drift(result)
+    state = load_requirements_state
+    return nil if state.nil? || legacy_state?(state)
+
+    interpreter = state['interpreter'].is_a?(Hash) ? state['interpreter'] : {}
+    if result['python'] != interpreter['python'] || result['executable'] != interpreter['executable']
+      return 'the interpreter of the active venv differs from the committed state'
+    end
+    return 'installed distributions of the active venv differ from the committed state' if result['distributions'] != state['distributions']
+    return 'files of an egg-info package differ from the committed state' if (result['unhashed'] || {}) != (state['unhashed'] || {})
+
+    nil
   end
 
   def incremental_attempts_file(staging)
@@ -1621,7 +1686,8 @@ sys.exit(0 if result['ok'] else 1)
   # an exchange
   def old_links
     parent = File.dirname(venv_path)
-    Dir.children(parent).select { |f| f.start_with?(link_prefix) }.map { |f| File.join(parent, f) }
+    own = %r{\A#{Regexp.escape(link_prefix)}\d+\z} # not `.<name>.link.x.builds` of another venv
+    Dir.children(parent).grep(own).map { |f| File.join(parent, f) }
   end
 
   # With atomic => true: all that is not the active venv. When the active venv is in sync,
@@ -1699,7 +1765,8 @@ sys.exit(0 if result['ok'] else 1)
     return nil unless File.symlink?(venv_path)
 
     target = File.expand_path(File.readlink(venv_path), File.dirname(venv_path))
-    (File.dirname(target) == builds_dir) ? File.basename(target) : nil
+    # expand_path on both sides: a path as `/opt//app/venv` is the same directory
+    (File.dirname(target) == File.expand_path(builds_dir)) ? File.basename(target) : nil
   end
 
   # The directory that has the files of the active venv: a build, or venv_path itself (a venv
@@ -1809,9 +1876,10 @@ sys.exit(0 if result['ok'] else 1)
   # pip does not download it, as it cannot continue after a network failure.
   def renew_pip(pip)
     store_files('--pip')
-    upgrade_pip_from_wheel_dir(pip)
+    # With `--no-index` no index is asked, so there can be no pip to install
+    upgrade_pip_from_wheel_dir(pip) if pip_in_wheel_dir? || !resource[:pip_args].include?('--no-index')
   rescue Puppet::ExecutionFailure => e
-    raise self.class::DownloadError, "Failed to upgrade pip in #{venv_dir}: #{e.message}"
+    raise self.class::DownloadError, "Failed to upgrade pip in #{venv_dir}: #{mask_login(e.message)}"
   end
 
   # Install all requirements. With combined => true (default) one pip invocation gets all
@@ -1849,10 +1917,22 @@ sys.exit(0 if result['ok'] else 1)
   # pip_args for a pip call that must use wheel_dir only: every package source in
   # pip_args is removed (an index, and also `--find-links`, which `--no-index` does not
   # turn off), then wheel_dir is the one source. Without wheel_dir: pip_args as they are.
-  def install_pip_args
+  # `hashes`: does pip check a hash for each package? Then the wheels that were built here are
+  # not a source: a requirement has the hash of the source archive, not of such a wheel.
+  def install_pip_args(hashes: false)
     return resource[:pip_args] unless resource[:wheel_dir]
 
-    local_only_args(resource[:pip_args]) + ['--no-index', '--find-links', resource[:wheel_dir]]
+    local_only_args(resource[:pip_args]) + ['--no-index', '--find-links', resource[:wheel_dir]] + built_wheels_args(hashes)
+  end
+
+  # Wheels that build_wheel made from source archives. They are not in wheel_dir itself: pip
+  # prefers a wheel, and an install with hashes would then fail on a hash that is not the same.
+  def built_wheels_dir
+    File.join(resource[:wheel_dir], '.built')
+  end
+
+  def built_wheels_args(hashes)
+    (!hashes && File.directory?(built_wheels_dir)) ? ['--find-links', built_wheels_dir] : []
   end
 
   # Pure: args without `--no-index` and without the source options and their values
@@ -1861,7 +1941,8 @@ sys.exit(0 if result['ok'] else 1)
   end
 
   # Pure: [args that are one of `options` with their values, all other args]. Each option
-  # takes a value, as `--opt value` or `--opt=value`.
+  # takes a value. pip accepts `--opt value`, `--opt=value`, `-o value`, `-ovalue`, and a long
+  # option cut short (`--extra-index`), so each of these forms counts.
   def split_args(args, options)
     take_value = false
     args.partition do |arg|
@@ -1869,8 +1950,36 @@ sys.exit(0 if result['ok'] else 1)
         take_value = false
         true
       else
-        take_value = options.include?(arg)
-        take_value || options.any? { |o| o.start_with?('--') && arg.start_with?("#{o}=") }
+        name, value = option_and_value(arg, options)
+        take_value = !name.nil? && value.nil?
+        !name.nil?
+      end
+    end
+  end
+
+  # Pure: [the full name of the option that `arg` is, its value if `arg` has it] or nil
+  def option_and_value(arg, options)
+    if arg.start_with?('--')
+      given, value = arg.split('=', 2)
+      found = options.include?(given) ? [given] : options.select { |o| o.start_with?('--') && given.length > 2 && o.start_with?(given) }
+      (found.size == 1) ? [found.first, value] : nil
+    elsif arg.match?(%r{\A-[a-zA-Z]}) && options.include?(arg[0, 2])
+      [arg[0, 2], (arg.length > 2) ? arg[2..] : nil]
+    end
+  end
+
+  # Pure: the package sources of pip_args as `--option value` pairs with full option names
+  def source_pairs(args)
+    names = { '-i' => '--index-url', '-f' => '--find-links' }
+    pending = nil
+    split_args(args, self.class::PIP_SOURCE_OPTIONS).first.each_with_object([]) do |arg, pairs|
+      if pending
+        pairs << pending << arg
+        pending = nil
+      else
+        name, value = option_and_value(arg, self.class::PIP_SOURCE_OPTIONS)
+        name = names.fetch(name, name)
+        value.nil? ? (pending = name) : (pairs << name << value)
       end
     end
   end
@@ -1885,7 +1994,7 @@ sys.exit(0 if result['ok'] else 1)
     wheel_dir = resource[:wheel_dir]
     resolve = pip + ['install', '--dry-run', '--quiet'] + targets
 
-    if command_ok?(resolve + install_pip_args)
+    if command_ok?(resolve + install_pip_args(hashes: hashes))
       Puppet.debug("Python venv #{venv_path}: all packages are in #{wheel_dir}")
       return
     end
@@ -1894,7 +2003,7 @@ sys.exit(0 if result['ok'] else 1)
 
     report = File.join(venv_dir, '.wheel_report.json')
     begin
-      resolve_with_index(resolve + resource[:pip_args] + ['--find-links', wheel_dir, '--report', report])
+      resolve_with_index(resolve + resource[:pip_args] + ['--find-links', wheel_dir] + built_wheels_args(hashes) + ['--report', report])
       result = store_files(report)
     ensure
       File.delete(report) if File.exist?(report)
@@ -1933,6 +2042,7 @@ sys.exit(0 if result['ok'] else 1)
     FileUtils.mkdir_p(tmp)
 
     index_args = split_args(resource[:pip_args], self.class::PIP_SOURCE_OPTIONS + self.class::PIP_CONNECTION_OPTIONS).first
+    index_args << '--no-index' if resource[:pip_args].include?('--no-index') # then the build requirements are in the sources too
     execute(pip + ['wheel', '--quiet', '--no-deps', '--wheel-dir', tmp, *index_args, '--find-links', wheel_dir, File.join(wheel_dir, source)],
             failonfail: true, combine: true)
     wheel = Dir.children(tmp).find { |f| f.end_with?('.whl') }
@@ -1941,11 +2051,13 @@ sys.exit(0 if result['ok'] else 1)
     built = File.join(tmp, wheel)
     File.chmod(0o644, built)
     File.open(built, File::RDONLY, &:fsync)
-    File.rename(built, File.join(wheel_dir, wheel))
-    fsync_dir(wheel_dir)
-    Puppet.notice("Python venv #{venv_path}: built #{wheel} from #{source} in #{wheel_dir}")
+    FileUtils.mkdir_p(built_wheels_dir)
+    File.rename(built, File.join(built_wheels_dir, wheel))
+    fsync_dir(built_wheels_dir)
+    Puppet.notice("Python venv #{venv_path}: built #{wheel} from #{source} in #{built_wheels_dir}")
   rescue Puppet::ExecutionFailure => e
-    raise self.class::DownloadError, "Failed to build a wheel from #{source}: #{e.message}; the source archive is kept, and the next run builds again"
+    # The message has the command line, and that can have the login of an index
+    raise self.class::DownloadError, "Failed to build a wheel from #{source}: #{mask_login(e.message)}; the source archive is kept, and the next run builds again"
   ensure
     remove_path(tmp)
   end
@@ -1971,6 +2083,14 @@ sys.exit(0 if result['ok'] else 1)
   # The bundled pip, or the pip in a copy of an old venv, can be too old: then renew it first
   def require_pip_for_wheel_dir(pip)
     min = self.class::MIN_PIP_FOR_WHEEL_DIR
+    return if pip_at_least?(pip, min)
+
+    # Offline first: a pip wheel in wheel_dir needs no index
+    begin
+      upgrade_pip_from_wheel_dir(pip) if pip_in_wheel_dir?
+    rescue Puppet::ExecutionFailure => e
+      Puppet.debug("Python venv #{venv_path}: no usable pip in #{resource[:wheel_dir]} (#{mask_login(e.message)})")
+    end
     return if pip_at_least?(pip, min)
 
     renew_pip(pip)
@@ -2013,15 +2133,15 @@ sys.exit(0 if result['ok'] else 1)
                    'metadata on the index, pip downloads it completely, and that download does not continue after a network failure')
     execute(cmd, failonfail: true, combine: true)
   rescue Puppet::ExecutionFailure => e
-    raise self.class::DownloadError, "Failed to resolve requirements for #{venv_path}: #{e.message}"
+    raise self.class::DownloadError, "Failed to resolve requirements for #{venv_path}: #{mask_login(e.message)}"
   end
 
   # Run FETCH_SCRIPT with the venv interpreter. Never raises; returns a Hash with 'ok'.
   def run_fetch(wheel_dir, report)
     cmd = [python_venv_path, '-I', '-c', self.class::FETCH_SCRIPT, wheel_dir, report, pip_cert.to_s]
     # Not in argv: the URLs can have a login, and Puppet logs the command
-    sources = split_args(resource[:pip_args], self.class::PIP_SOURCE_OPTIONS).first
-    environment = { 'PYTHON_VENV_SOURCES' => JSON.generate(sources) }
+    environment = { 'PYTHON_VENV_SOURCES' => JSON.generate(source_pairs(resource[:pip_args])) }
+    environment['PYTHON_VENV_NO_INDEX'] = '1' if resource[:pip_args].include?('--no-index')
     output = execute(cmd, failonfail: false, combine: false, custom_environment: environment)
     result = JSON.parse(output.to_s)
     return { 'ok' => false, 'errors' => ['wheel fetch produced no result'] } unless result.is_a?(Hash)
@@ -2044,16 +2164,16 @@ sys.exit(0 if result['ok'] else 1)
   def pip_install_requirements(files, use_cache, pip)
     cmd = pip + ['install']
     files.each { |f| cmd << '-r' << f }
-    cmd += install_pip_args
+    cmd += install_pip_args(hashes: resource[:wheel_dir] ? hash_checking?(files) : false)
     cmd << '--no-cache-dir' unless use_cache || cmd.include?('--no-cache-dir')
 
-    Puppet.info("Executing pip install: #{cmd.join(' ')}")
+    Puppet.info("Executing pip install: #{mask_login(cmd.join(' '))}")
 
     begin
       output = execute(cmd, failonfail: true, combine: true)
       Puppet.debug("Pip install output: #{output}")
     rescue Puppet::ExecutionFailure => e
-      raise Puppet::Error, "Failed to install requirements in #{venv_path}: #{e.message}"
+      raise Puppet::Error, "Failed to install requirements in #{venv_path}: #{mask_login(e.message)}"
     end
   end
 

@@ -32,6 +32,8 @@ All notable changes to this project will be documented in this file.
   installs that did not finish, and in every case where a copy is not safe (a removed
   requirement, a changed interpreter, a failed verification), the venv is built from
   scratch next to the active one.
+- With `atomic => true`, a `path` that is a mount point fails before the build, with an error
+  that names `atomic => false`. Such a directory cannot become a symlink.
 - With `atomic => true`, an update does not start when the free space is less than the size of
   the active venv and 10 % more. The run fails before it writes anything, and the old venv
   stays. There is no check when a requirement was removed, as the new venv can be smaller.
