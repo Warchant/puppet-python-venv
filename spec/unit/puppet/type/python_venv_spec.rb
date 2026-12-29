@@ -19,6 +19,10 @@ describe Puppet::Type.type(:python_venv) do
       expect(type.attrtype(:python_executable)).to eq(:param)
     end
 
+    it 'has a system_site_packages parameter' do
+      expect(type.attrtype(:system_site_packages)).to eq(:param)
+    end
+
     it 'has a requirements parameter' do
       expect(type.attrtype(:requirements)).to eq(:param)
     end
@@ -141,6 +145,36 @@ describe Puppet::Type.type(:python_venv) do
       end
     end
 
+    context 'system_site_packages parameter' do
+      it 'accepts true' do
+        expect { type.new(path: '/opt/venv', system_site_packages: true) }.not_to raise_error
+      end
+
+      it 'accepts false' do
+        expect { type.new(path: '/opt/venv', system_site_packages: false) }.not_to raise_error
+      end
+
+      it 'accepts string "true"' do
+        resource = type.new(path: '/opt/venv', system_site_packages: 'true')
+        expect(resource[:system_site_packages]).to be true
+      end
+
+      it 'accepts string "false"' do
+        resource = type.new(path: '/opt/venv', system_site_packages: 'false')
+        expect(resource[:system_site_packages]).to be false
+      end
+
+      it 'has a default value of false' do
+        resource = type.new(path: '/opt/venv')
+        expect(resource[:system_site_packages]).to be false
+      end
+
+      it 'rejects invalid values' do
+        expect { type.new(path: '/opt/venv', system_site_packages: 'maybe') }
+          .to raise_error(Puppet::ResourceError, %r{Invalid value "maybe"})
+      end
+    end
+
     context 'requirements parameter' do
       it 'accepts an array of strings' do
         expect { type.new(path: '/opt/venv', requirements: ['package1==1.0', 'package2']) }.not_to raise_error
@@ -241,6 +275,7 @@ describe Puppet::Type.type(:python_venv) do
         path: '/opt/venv',
         ensure: :present,
         python_executable: '/usr/bin/python3.9',
+        system_site_packages: true,
         requirements: ['requests==2.28.1'],
         requirements_files: ['/opt/requirements.txt'],
         pip_args: ['--no-cache-dir'],
@@ -249,6 +284,7 @@ describe Puppet::Type.type(:python_venv) do
       expect(resource[:path]).to eq('/opt/venv')
       expect(resource[:ensure]).to eq(:present)
       expect(resource[:python_executable]).to eq('/usr/bin/python3.9')
+      expect(resource[:system_site_packages]).to be true
       expect(resource[:requirements]).to eq(['requests==2.28.1'])
       expect(resource[:requirements_files]).to eq(['/opt/requirements.txt'])
       expect(resource[:pip_args]).to eq(['--no-cache-dir'])

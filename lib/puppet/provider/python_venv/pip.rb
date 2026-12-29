@@ -14,8 +14,9 @@ Puppet::Type.type(:python_venv).provide(:pip) do
     Correctness model:
     * The venv is "done" only when the commit marker (.requirements_state) exists,
       matches the declared inputs, and verification passes.
-    * Any change or failed check builds a new venv: requirements are installed, data is flushed to disk, every installed file is verified against its
-      RECORD sha256, and only then the marker is written atomically.
+    * Any change or failed check builds a new venv: requirements are installed, data is
+      flushed to disk, every installed file is verified against its RECORD sha256, and
+      only then the marker is written atomically.
     * atomic => true (default): the path is a symlink to a build in .<name>.builds/; the
       new venv is built there and the symlink is switched with one rename once it is
       committed. Applications see the old venv or the new one, never a partial one; a
@@ -990,9 +991,7 @@ sys.exit(0 if result['ok'] else 1)
       state['individual_requirements_list'] = resource[:requirements].sort
     end
 
-    # A venv has no access to the system packages. 0.1.x had a parameter for it: with this key,
-    # its venvs without access are kept, and its venvs with access are rebuilt.
-    state['system_site_packages'] = false
+    state['system_site_packages'] = resource[:system_site_packages] ? true : false
 
     Puppet.debug("Calculated expected state: #{state.inspect}")
     state
@@ -1106,8 +1105,9 @@ sys.exit(0 if result['ok'] else 1)
     nil
   end
 
+  # A 0.1.0 state file: same requirement keys (no system_site_packages) plus pip_freeze_hash
   def legacy_state_matches?(state, expected)
-    legacy_inputs(state) == expected
+    state.reject { |k, _| k == 'pip_freeze_hash' } == expected.reject { |k, _| k == 'system_site_packages' }
   end
 
   # Is this a state file of 0.1.0? It has no format number, but keys for the requirements.
@@ -1115,14 +1115,11 @@ sys.exit(0 if result['ok'] else 1)
     !state.key?('format') && state.keys.any? { |k| k == 'individual_requirements' || k.start_with?('file:') }
   end
 
-  # The inputs that the venv was built from
+  # The inputs that the venv was built from. 0.1.0 did not write system_site_packages, but
+  # python did, in pyvenv.cfg.
   def committed_inputs(state)
-    legacy_state?(state) ? legacy_inputs(state) : state['inputs']
-  end
+    return state['inputs'] unless legacy_state?(state)
 
-  # The inputs in a 0.1.0 state file: the same requirement keys, plus pip_freeze_hash. 0.1.0 did
-  # not write system_site_packages, but python did, in pyvenv.cfg.
-  def legacy_inputs(state)
     system_site_packages = File.read(pyvenv_cfg_path).match?(%r{^include-system-site-packages\s*=\s*true\s*$}i)
     state.reject { |k, _| k == 'pip_freeze_hash' }.merge('system_site_packages' => system_site_packages)
   end
@@ -1543,10 +1540,14 @@ sys.exit(0 if result['ok'] else 1)
   end
 
   def create_venv
+    cmd = [python_cmd, '-m', 'venv']
+    cmd << '--system-site-packages' if resource[:system_site_packages]
+    cmd << venv_dir
+
     Puppet.info("Creating Python virtual environment at #{venv_path}")
 
     begin
-      execute([python_cmd, '-m', 'venv', venv_dir], failonfail: true, combine: true)
+      execute(cmd, failonfail: true, combine: true)
     rescue Puppet::ExecutionFailure => e
       raise Puppet::Error, "Failed to create virtual environment at #{venv_path}: #{e.message}"
     end

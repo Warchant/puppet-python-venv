@@ -330,7 +330,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(from_scratch?).to be true
       end
 
-      it 'is built from scratch when it has access to the system packages' do
+      it 'is built from scratch when system_site_packages is different' do
         write_marker(legacy)
         allow(File).to receive(:realpath).and_call_original
         allow(File).to receive(:realpath).with(File.join(venv, 'bin', 'python')).and_return(base_python)
@@ -485,8 +485,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(provider.incremental_blocker(inputs(['six==1']), inputs([], ['six==1']))).to be_nil
     end
 
-    it 'blocks an upgrade when the old venv has access to the system packages' do
-      expect(provider.incremental_blocker(inputs(['six==1'], system_site_packages: true), inputs(['six==2'])))
+    it 'blocks an upgrade when system_site_packages changes' do
+      expect(provider.incremental_blocker(inputs(['six==1']), inputs(['six==2'], system_site_packages: true)))
         .to match(%r{system_site_packages})
     end
 

@@ -181,9 +181,9 @@ flowchart TD
   installed in the copy.
 - **When the copy is not used.** The venv is built from scratch (next to the active one)
   when a requirement was removed, when a requirements file has `-r`, `-c`, `-e`, a URL or
-  a path, when pip options in a requirements file changed, when the interpreter changed,
-  when the active venv has access to the system packages (an option of 0.1.x), when it
-  fails sha256 verification, and when the upgraded copy fails verification.
+  a path, when pip options in a requirements file changed, when the interpreter or
+  `system_site_packages` changed, when the active venv fails sha256 verification, and when
+  the upgraded copy fails verification.
 - **Paths.** A venv contains its own absolute path. After the copy, the provider rewrites
   the shebang of each script in `bin/`, the `activate` scripts and `pyvenv.cfg`, and
   updates the `RECORD` row of each rewritten script. `verify => hash` then passes.
@@ -237,6 +237,7 @@ In practice, your manifest is the source of truth for the venv content.
   active build in `.<name>.builds/` next to it; point applications at this path.
 - `ensure`: `present` (default) or `absent`.
 - `python_executable`: Python binary for venv creation. Default: `python3`.
+- `system_site_packages`: `true`/`false` (default `false`). if `true` - adds `--system-site-packages` flag to `pip install`
 - `requirements`: array of requirement specs (for example `['httpx==0.27.0']`).
 - `requirements_files`: array of absolute paths to requirements files.
 - `pip_args`: extra args appended to the `pip install` command for requirements.
@@ -283,13 +284,14 @@ python_venv { '/opt/apps/myapp/.venv':
 
 ```puppet
 python_venv { '/opt/apps/myapp/.venv':
-  ensure             => present,
-  python_executable  => '/usr/bin/python3',
-  requirements_files => [
+  ensure               => present,
+  python_executable    => '/usr/bin/python3',
+  system_site_packages => false,
+  requirements_files   => [
     '/opt/apps/myapp/requirements/base.txt',
     '/opt/apps/myapp/requirements/prod.txt',
   ],
-  requirements       => [
+  requirements         => [
     'gunicorn==22.0.0',
     'uvicorn[standard]==0.30.6',
   ],

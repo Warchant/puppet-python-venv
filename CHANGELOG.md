@@ -4,12 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Release 0.2.0
 
-**Breaking changes**
+**Behavior changes**
 
-- The `system_site_packages` parameter is removed. A venv has no access to the system
-  packages: put each package that the application needs in the requirements. A manifest
-  that sets the parameter fails, so remove it first. A venv that was built with
-  `system_site_packages => true` is rebuilt once; other venvs are not.
 - `atomic` is now `true` by default, and the new `incremental` parameter too. The change does
   not start a rebuild. At its next rebuild, a venv directory becomes a symlink to a build in
   `.<name>.builds/`. The disk must have space for two venvs. When only versions change, a

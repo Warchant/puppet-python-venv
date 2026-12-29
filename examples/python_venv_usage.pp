@@ -16,13 +16,14 @@ file { '/opt/apps/myapp/requirements/prod.txt':
 }
 
 python_venv { '/opt/apps/myapp/.venv':
-  ensure             => present,
-  python_executable  => '/usr/bin/python3',
-  requirements_files => [
+  ensure               => present,
+  python_executable    => '/usr/bin/python3',
+  system_site_packages => false,
+  requirements_files   => [
     '/opt/apps/myapp/requirements/base.txt',
     '/opt/apps/myapp/requirements/prod.txt',
   ],
-  requirements       => [
+  requirements         => [
     'uvicorn[standard]==0.30.6',
     'gunicorn==22.0.0',
   ],

@@ -24,9 +24,10 @@ individual package specifications.
 
 ```puppet
 python_venv { '/opt/myapp/venv':
-  ensure            => present,
-  python_executable => '/usr/bin/python3',
-  requirements      => ['requests==2.28.1', 'flask==2.2.2'],
+  ensure             => present,
+  python_executable  => '/usr/bin/python3',
+  system_site_packages => true,
+  requirements       => ['requests==2.28.1', 'flask==2.2.2'],
 }
 ```
 
@@ -71,6 +72,7 @@ The following parameters are available in the `python_venv` type.
 * [`requirements`](#-python_venv--requirements)
 * [`requirements_files`](#-python_venv--requirements_files)
 * [`combined`](#-python_venv--combined)
+* [`system_site_packages`](#-python_venv--system_site_packages)
 * [`verify`](#-python_venv--verify)
 * [`wheel_dir`](#-python_venv--wheel_dir)
 
@@ -107,8 +109,8 @@ the value of `atomic`.
   scratch. With `wheel_dir`, a failed download is not such an install. A kept copy
   uses the disk space of a second venv.
 A build from scratch is also used when a requirement was removed, when a
-requirements file has `-r`, `-c`, `-e`, a URL or a path, when the interpreter
-changed, and when the active venv fails verification.
+requirements file has `-r`, `-c`, `-e`, a URL or a path, when the interpreter or
+`system_site_packages` changed, and when the active venv fails verification.
 A package that is only a dependency of a changed package stays installed, even if
 the new version does not need it. A requirement without a version is not upgraded.
 
@@ -160,6 +162,14 @@ How `requirements_files` and `requirements` are installed.
 Changing it takes effect at the next rebuild.
 
 Default value: `true`
+
+##### <a name="-python_venv--system_site_packages"></a>`system_site_packages`
+
+Valid values: `true`, `false`, `true`, `false`
+
+Whether to give the virtual environment access to system site packages.
+
+Default value: `false`
 
 ##### <a name="-python_venv--verify"></a>`verify`
 
