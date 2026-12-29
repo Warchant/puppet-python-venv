@@ -75,9 +75,20 @@ With `atomic => true`, an update needs space for a second venv until it is compl
   unfinished build is deleted. The provider does not start a second build in that run. The
   complete files in `wheel_dir` stay, and the part file is deleted.
 
-Use `atomic => false` only where the disk has no room for a second copy, and the venv can be
-unavailable. Use it also when `path` is a mount point (a volume, a tmpfs): such a directory
-cannot become a symlink, and with `atomic => true` the run fails before the build. Changing `atomic` takes effect at the next rebuild, which converts the layout
+#### What cannot become a symlink
+
+With `atomic => true`, the first rebuild replaces the venv directory with a symlink. In these
+cases the run fails before the build, and the error tells what to change:
+
+- `path` is a mount point (a volume, a bind mount, a tmpfs). This fails with `atomic => false` too,
+  because each rebuild replaces the directory. Mount the file system one directory higher.
+- A `file` resource with the same path has `ensure => directory`. It would delete the symlink at
+  each run. Set `links => follow` in that resource, or use `atomic => false`. If the path is a
+  symlink already, the complete Puppet run stops before the first change, because the `file`
+  resource would otherwise delete the working venv.
+
+Use `atomic => false` only for such a `file` resource, or where the disk has no room for a second
+copy and the venv can be unavailable. Changing `atomic` takes effect at the next rebuild, which converts the layout
 (and removes `.<name>.builds/` when switching back to `false`). Point applications at the
 venv path, never at a build directory: builds are deleted when replaced.
 
@@ -209,7 +220,8 @@ flowchart TD
 - **When the copy is not used.** The venv is built from scratch (next to the active one)
   when a requirement was removed, when a requirements file has `-r`, `-c`, `-e`, a URL or
   a path, when pip options in a requirements file changed, when the marker of a requirement
-  changed, when a hash changed and the version did not, when the interpreter or
+  changed, when the hash of a package changed or was added and its version did not change, when
+  the interpreter or
   `system_site_packages` changed, when the active venv fails sha256 verification or its
   packages are not those of the last commit (for example after a `pip install` by hand),
   and when the upgraded copy fails verification.

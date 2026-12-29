@@ -188,6 +188,27 @@ if [ "$ATOMIC" = true ]; then
   check '  ... next run is a no-op' "$(apply)" 0
 fi
 
+# --- a path that is not in its shortest form --------------------------------------
+check 'a slash at the end of the path changes nothing' "$(VENV="$VENV/" apply)" 0
+check '  ... and the venv is there' "$([ "$(six_version)" = none ] && echo missing || echo works)" works
+echo 'six==1.15.0' > "$REQ"
+check '  ... an update changes' "$(VENV="$(dirname "$VENV")//$(basename "$VENV")/" apply)" 2
+check '  ... and installs' "$(six_version)" 1.15.0
+check_mode '  ... at the same path' "$(layout)" symlink directory
+check '  ... next run is a no-op' "$(apply)" 0
+
+# --- a file resource with the same path -------------------------------------------
+apply_with_file() { # $1 = extra attributes of the file resource
+  local rc=0
+  puppet apply --detailed-exitcodes --modulepath "$WORK/modules" \
+    -e "file { '$VENV': ensure => directory, ${1:-} } -> $(manifest "atomic => $ATOMIC,")" >"$LOG" 2>&1 || rc=$?
+  echo "$rc"
+}
+check_mode 'a file resource that would replace the symlink stops the run' "$(apply_with_file)" 1 0
+check '  ... and the venv still works' "$(six_version)" 1.15.0
+check 'with links => follow it changes nothing' "$(apply_with_file 'links => follow,')" 0
+check_mode '  ... and the layout is the same' "$(layout)" symlink directory
+
 # --- adoption of venvs created by 0.1.0 ---------------------------------------
 if [ -n "${LEGACY_LIBDIR:-}" ]; then
   rm -rf "$VENV" "$WORK/.venv.builds"

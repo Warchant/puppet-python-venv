@@ -257,8 +257,8 @@ def rewrite(path, src, dst, whole):
     with open(path, 'rb') as f:
         data = f.read()
     if whole:
-        # Only where the path ends: /opt/py must not change /opt/python3.11
-        new = re.sub(re.escape(src) + br'(?![\w.+-])', lambda m: dst, data)
+        # Only a complete path: /opt/py must not change /opt/python3.11 or /srv/opt/py
+        new = re.sub(br'(?<![\w.+@~/\x80-\xff-])' + re.escape(src) + br'(?![\w.+@~\x80-\xff-])', lambda m: dst, data)
     else:
         # pip writes one shebang line, or for a long path a /bin/sh line and an exec line
         lines = data.split(b'\n', 2)
@@ -603,6 +603,8 @@ def read_page(opener, url, attempts, base):
             if e.code < 500 and e.code not in (408, 429):
                 raise (NotThere if e.code in (404, 410) else Fatal)(http_error(e))
         except (OSError, EOFError, zlib.error, HTTPException) as e:
+            if is_certificate_error(e):
+                raise Fatal(certificate_error(e))
             last = e
     raise Fatal('%s: %s' % (type(last).__name__, last))
 
@@ -667,6 +669,15 @@ class Login(BaseHandler):
         return req
 
     https_request = http_request
+
+
+def is_certificate_error(e):
+    """Pure: a new request does not solve it. urllib puts the error of ssl in `reason`."""
+    return isinstance(getattr(e, 'reason', e), ssl.CertificateError)
+
+
+def certificate_error(e):
+    return '%s; for an index with a private CA, set --cert in pip_args' % getattr(e, 'reason', e)
 
 
 def http_error(e):
@@ -842,6 +853,8 @@ def store(opener, item, wheel_dir, incoming, attempts, base):
         except Fatal:
             raise
         except (OSError, HTTPException) as e:
+            if is_certificate_error(e):
+                raise Fatal(certificate_error(e))
             if isinstance(e, OSError):
                 stop_on_full_disk(e)
             last = '%s: %s' % (type(e).__name__, e)
@@ -990,6 +1003,7 @@ sys.exit(0 if result['ok'] else 1)
   end
 
   def destroy
+    refuse_mount_point
     remove_path(venv_path)
     fsync_dir(File.dirname(venv_path)) if File.directory?(File.dirname(venv_path))
     remove_path(builds_dir)
@@ -1057,16 +1071,25 @@ sys.exit(0 if result['ok'] else 1)
     text.valid_encoding? ? text : text.force_encoding(Encoding::ISO_8859_1).encode(Encoding::UTF_8)
   end
 
-  # Parse requirements from a requirements.txt file, ignoring comments and empty lines
+  # Pure: the lines of a requirements file as pip sees them: a line that ends with a backslash
+  # continues in the next one, and a comment starts at the start of a line or after a space.
+  def logical_lines(text)
+    lines = ['']
+    text.split(self.class::LINE_END).each do |line|
+      comment = line.match?(%r{\A[[:space:]]*#})
+      if line.end_with?('\\') && !comment
+        lines[-1] += line.gsub(%r{\A\\+|\\+\z}, '')
+      else
+        lines[-1] += comment ? " #{line}" : line
+        lines << ''
+      end
+    end
+    lines.map { |l| l.sub(%r{(\A|[[:space:]]+)#.*\z}, '').strip }.reject(&:empty?)
+  end
+
+  # The requirements and options of a requirements.txt file, one item for each
   def parse_requirements_file(file_path)
-    requirements_text(file_path).split(self.class::LINE_END).map { |line|
-      # Remove inline comments
-      line = line.split('#').first || ''
-      # Strip whitespace
-      line = line.strip
-      # Return nil for empty lines
-      line.empty? ? nil : line
-    }.compact.sort
+    logical_lines(requirements_text(file_path)).sort
   rescue StandardError => e
     Puppet.warning("Failed to parse requirements file #{file_path}: #{e.message}")
     []
@@ -1135,8 +1158,8 @@ sys.exit(0 if result['ok'] else 1)
     return true unless old_inputs.is_a?(Hash)
     return true if old_inputs['system_site_packages'] != new_inputs['system_site_packages']
 
-    old, new = [old_inputs, new_inputs].map { |i| classify_requirements(i).values_at(:names, :opaque).sum(Set.new) }
-    !(old - new).empty?
+    old, new = [old_inputs, new_inputs].map { |i| classify_requirements(i) }
+    !(old[:packages].keys - new[:packages].keys).empty? || !(old[:opaque] - new[:opaque]).empty?
   end
 
   # Policy for incremental => true (pure: no I/O). Returns nil when the new inputs can be
@@ -1152,14 +1175,20 @@ sys.exit(0 if result['ok'] else 1)
     return "requirement line cannot be compared: #{mask_login(opaque)}" if opaque
     return 'pip options in the requirements changed' if old[:options] != new[:options]
 
-    removed = old[:names] - new[:names]
+    removed = old[:packages].keys - new[:packages].keys
     return "requirements were removed: #{removed.sort.join(', ')}" unless removed.empty?
 
     # pip says "already satisfied" for these and changes nothing, but a new venv would differ
-    markers = old[:markers].select { |name, marker| new[:markers].key?(name) && new[:markers][name] != marker }.keys
+    markers = old[:packages].keys.reject { |name| [old, new].map { |i| i[:packages][name].map { |r| r[:marker] }.uniq.sort }.uniq.one? }
     return "the marker of a requirement changed: #{markers.sort.join(', ')}" unless markers.empty?
-    if (old[:lines] - new[:lines]).empty? && !(old[:hashes] - new[:hashes]).empty?
-      return 'the hash of a requirement changed, and its version did not'
+
+    if old[:loose_hash]
+      # 0.1.x wrote each --hash as an item of its own, so it is not known which package it is for
+      kept = new[:packages].slice(*old[:packages].keys).values.flatten.flat_map { |r| r[:hashes] }
+      return 'the committed state does not tell which package a hash is for' unless (old[:hashes] ^ kept).empty?
+    else
+      hashes = old[:packages].keys.reject { |name| hashes_still_valid?(old[:packages][name], new[:packages][name]) }
+      return "the hash of a requirement changed, and its version did not: #{hashes.sort.join(', ')}" unless hashes.empty?
     end
 
     # 0.1.x wrote an empty list for a file that is not UTF-8, so it can be wrong
@@ -1170,15 +1199,28 @@ sys.exit(0 if result['ok'] else 1)
 
   private
 
-  # Split the requirement lines of an inputs hash into package names (PEP 503 form),
-  # option lines, and lines that cannot be compared (nested files, URLs, paths).
+  # Pure: is the installed file of a package still one that the new hashes allow? Each argument
+  # is a list of requirements for one package. Another version is installed again in any case.
+  def hashes_still_valid?(old, new)
+    new.all? do |requirement|
+      same = old.select { |r| r[:version] == requirement[:version] }
+      next true if same.empty? || requirement[:hashes].empty?
+
+      hashes = same.flat_map { |r| r[:hashes] }
+      !hashes.empty? && (hashes - requirement[:hashes]).empty?
+    end
+  end
+
+  # Split the requirement lines of an inputs hash into packages (the name in PEP 503 form, and
+  # its requirements), option lines, and lines that cannot be compared (nested files, URLs, paths).
   def classify_requirements(inputs)
     lines = inputs.select { |k, _| k.start_with?('file_list:') || k == 'individual_requirements_list' }
-                  .values.flatten.grep(String).flat_map { |l| l.split(self.class::LINE_END) }.map(&:strip).reject(&:empty?)
-    result = { names: Set.new, options: Set.new, opaque: Set.new, markers: {}, hashes: Set.new, lines: Set.new }
+                  .values.flatten.grep(String).flat_map { |l| logical_lines(l) }
+    result = { packages: {}, options: Set.new, opaque: Set.new, hashes: Set.new, loose_hash: false }
     lines.each do |line|
-      result[:hashes].merge(line.scan(%r{--hash[=\s]\s*(\S+)}).flatten)
-      next if line.start_with?('--hash') || line == '\\'
+      hashes = line.scan(%r{--hash[=\s]\s*(\S+)}).flatten
+      result[:hashes].merge(hashes)
+      next result[:loose_hash] = true if line.start_with?('--hash')
 
       if line.start_with?('-')
         result[:options] << line
@@ -1186,13 +1228,12 @@ sys.exit(0 if result['ok'] else 1)
       elsif line.include?('://') || line.match?(%r{(\A|@\s*)[\w+.-]+:}) || line.start_with?('.', '/')
         result[:opaque] << line
       else
-        name = line.split(%r{[\s;@\[=<>!~\\]}, 2).first.to_s.downcase.gsub(%r{[-_.]+}, '-')
+        name = line.split(%r{[\s;@\[(=<>!~\\]}, 2).first.to_s.downcase.gsub(%r{[-_.]+}, '-')
         next result[:opaque] << line if name.empty?
 
-        result[:names] << name
-        requirement = line.sub(%r{\s--hash.*\z}, '').sub(%r{\s*\\\z}, '')
-        result[:lines] << requirement.gsub(%r{\s+}, '')
-        result[:markers][name] = requirement.split(';', 2)[1].to_s.gsub(%r{\s+}, '')
+        version, marker = line.sub(%r{\s--hash.*\z}, '').gsub(%r{\s+}, '').split(';', 2)
+        version = version.sub(%r{\A[\w.-]+(\[[^\]]*\])?}, '').delete('()') # without the name and the extras
+        (result[:packages][name] ||= []) << { version: version, marker: marker.to_s, hashes: hashes }
       end
     end
     result
@@ -1295,12 +1336,14 @@ sys.exit(0 if result['ok'] else 1)
   # * atomic => false: delete the venv and build in place (one venv on disk); if the
   #   build fails, there is no venv until a later run succeeds.
   def rebuild(reason)
+    refuse_mount_point
     # Computed before anything is touched, so invalid inputs never affect the venv
     expected = calculate_expected_state
     base_python = resolved_base_python
 
     if resource[:atomic]
-      require_switchable
+      raise Puppet::Error, resource.conflicting_file_error if resource.conflicting_file
+
       staging = incremental_staging(reason, expected, base_python)
       remove_stale_builds(keep: staging && File.basename(staging))
       dir = staging && upgrade_in_copy(staging, expected, base_python)
@@ -1326,17 +1369,23 @@ sys.exit(0 if result['ok'] else 1)
     Puppet.info("Python venv #{venv_path}: #{dir} built, flushed to disk and verified")
   end
 
-  # atomic => true must rename the venv directory once, to put a symlink at its path. A
-  # mount point cannot be renamed. Fail before the build, not after it at each run.
-  def require_switchable
-    return unless File.directory?(venv_path) && !File.symlink?(venv_path)
+  # Each rebuild replaces the venv directory, and the system does not allow to rename or remove
+  # a mount point. Fail before anything is built or deleted, not after it at each run.
+  def refuse_mount_point
+    return unless File.directory?(venv_path) && !File.symlink?(venv_path) && mount_point?(venv_path)
 
-    inside = File.stat(venv_path)
-    outside = File.stat(File.dirname(venv_path))
-    return unless inside.dev != outside.dev || inside.ino == outside.ino
+    raise Puppet::Error, "#{venv_path} is a mount point, and the venv directory must be replaceable. " \
+                         "Mount the file system one directory higher, at #{File.dirname(venv_path)}"
+  end
 
-    raise Puppet::Error, "#{venv_path} is a mount point: it cannot become a symlink to a build. Set `atomic => false` " \
-                         'for this venv, or mount the file system one directory higher'
+  # A bind mount can be on the same device as its parent, so the device number is not sufficient
+  def mount_point?(dir)
+    path = File.realpath(dir).b
+    File.binread('/proc/self/mountinfo').each_line.any? do |line|
+      line.split(' ')[4].to_s.gsub(%r{\\([0-7]{3})}n) { Regexp.last_match(1).oct.chr } == path
+    end
+  rescue Errno::ENOENT # no /proc
+    File.stat(dir).dev != File.stat(File.dirname(dir)).dev
   end
 
   # The directory for an upgrade in a copy of the active venv, or nil when the venv must

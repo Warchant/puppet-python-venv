@@ -32,8 +32,8 @@ All notable changes to this project will be documented in this file.
   installs that did not finish, and in every case where a copy is not safe (a removed
   requirement, a changed interpreter, a failed verification), the venv is built from
   scratch next to the active one.
-- With `atomic => true`, a `path` that is a mount point fails before the build, with an error
-  that names `atomic => false`. Such a directory cannot become a symlink.
+- With `atomic => true`, a `file` resource with `ensure => directory` for the same path is an
+  error, because it would delete the symlink at each run. Set `links => follow` in it.
 - With `atomic => true`, an update does not start when the free space is less than the size of
   the active venv and 10 % more. The run fails before it writes anything, and the old venv
   stays. There is no check when a requirement was removed, as the new venv can be smaller.
@@ -55,6 +55,10 @@ All notable changes to this project will be documented in this file.
   now removes the old venv and reports a change.
 - A build that was deleted only in part (Puppet was killed) could be used again.
 - A login in the URL of a changed requirement is not written to the log any more.
+- A `path` that is a mount point fails before anything is built or deleted, with an error that
+  tells what to do. Before, the run deleted the files in it and then failed. The provider must
+  replace the venv directory, so mount the file system one directory higher.
+- A `path` with a slash at the end, or with two slashes, is used in its shortest form.
 - On a full disk, the provider built the venv a second time. Now the run fails with the reason,
   and the unfinished build is deleted, so the device has its space back.
 - A requirements file with a byte order mark, with line ends that only python knows, or with

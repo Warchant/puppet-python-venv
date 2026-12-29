@@ -88,8 +88,9 @@ How the venv is replaced when it has to be rebuilt.
 * `false`: delete the venv and build it again in place. Needs disk space for one
   venv; the venv is unavailable during the rebuild, and stays unavailable if the
   rebuild fails, until a later run succeeds.
-Changing it takes effect at the next rebuild. A `path` that is a mount point cannot
-become a symlink: use `false` for it.
+Changing it takes effect at the next rebuild. With `true`, a `file`
+resource for the same path must not have `ensure => directory`, except with
+`links => follow`.
 
 Default value: `true`
 
@@ -119,7 +120,7 @@ the new version does not need it. A requirement without a version is not upgrade
 
 ##### <a name="-python_venv--path"></a>`path`
 
-The path where the virtual environment should be created.
+The path where the virtual environment should be created. Must not be a mount point.
 
 ##### <a name="-python_venv--pip_args"></a>`pip_args`
 

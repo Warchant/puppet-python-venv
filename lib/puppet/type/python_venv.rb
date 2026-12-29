@@ -30,12 +30,18 @@ Puppet::Type.newtype(:python_venv) do
   end
 
   newparam(:path, namevar: true) do
-    desc 'The path where the virtual environment should be created.'
+    desc 'The path where the virtual environment should be created. Must not be a mount point.'
 
     validate do |value|
       unless Puppet::Util.absolute_path?(value)
         raise ArgumentError, "Path must be absolute, got: #{value}"
       end
+    end
+
+    # The shortest form. For the system, `/opt/venv/` is not the symlink `/opt/venv` but the
+    # directory behind it.
+    munge do |value|
+      "/#{value.split('/').reject { |part| part.empty? || part == '.' }.join('/')}"
     end
   end
 
@@ -150,8 +156,9 @@ Puppet::Type.newtype(:python_venv) do
       * `false`: delete the venv and build it again in place. Needs disk space for one
         venv; the venv is unavailable during the rebuild, and stays unavailable if the
         rebuild fails, until a later run succeeds.
-      Changing it takes effect at the next rebuild. A `path` that is a mount point cannot
-      become a symlink: use `false` for it.
+      Changing it takes effect at the next rebuild. With `true`, a `file`
+      resource for the same path must not have `ensure => directory`, except with
+      `links => follow`.
     DESC
 
     newvalues(:true, :false, true, false)
@@ -288,6 +295,25 @@ Puppet::Type.newtype(:python_venv) do
     if self[:requirements].empty? && self[:requirements_files].empty? && self[:ensure] == :present
       debug('No requirements specified - venv will be created but no packages installed')
     end
+  end
+
+  # A `file` resource that puts a directory in place of the symlink of `atomic => true`, or nil.
+  # With `links => follow` it looks at the directory behind the symlink, and changes nothing.
+  def conflicting_file
+    return unless self[:atomic] && self[:ensure] != :absent && catalog
+
+    file = catalog.resource(:file, self[:path])
+    file if file && file[:ensure] == :directory && file[:links] != :follow
+  end
+
+  def conflicting_file_error
+    "#{conflicting_file.ref} makes a directory at #{self[:path]}, and `atomic => true` needs a symlink there. " \
+      'Set `links => follow` in that resource, or set `atomic => false` for the venv'
+  end
+
+  # Before any resource is applied: later, that resource has deleted the symlink already
+  def pre_run_check
+    raise Puppet::Error, conflicting_file_error if conflicting_file && File.symlink?(self[:path])
   end
 
   # Auto-require requirements files

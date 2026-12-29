@@ -161,13 +161,49 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     it 'fails before the build when the venv directory is a mount point' do
       File.delete(venv)
       FileUtils.mv(File.join(builds, build_dirs.first), venv)
-      mounted = instance_double(File::Stat, dev: 1, ino: 2)
-      parent = instance_double(File::Stat, dev: 9, ino: 3)
-      allow(File).to receive(:stat).and_call_original
-      allow(File).to receive(:stat).with(venv).and_return(mounted)
-      allow(File).to receive(:stat).with(tmpdir).and_return(parent)
-      expect { provider.sync_requirements }.to raise_error(Puppet::Error, %r{is a mount point.*atomic => false})
+      # A bind mount in the same file system: the device number is that of the parent
+      allow(File).to receive(:binread).and_call_original
+      allow(File).to receive(:binread).with('/proc/self/mountinfo').and_return("36 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 36 8:1 /data #{venv} rw - ext4 /dev/sda1 rw\n")
+      expect { provider.sync_requirements }.to raise_error(Puppet::Error, %r{is a mount point.*one directory higher})
       expect(commands).to be_empty
+    end
+
+    describe '#mount_point?' do
+      def mounts(path)
+        allow(File).to receive(:binread).with('/proc/self/mountinfo').and_return("36 1 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n40 36 8:1 /x #{path} rw - ext4 /dev/sda1 rw\n".b)
+      end
+
+      it 'reads the table of the kernel, also for a name with a space or with a letter that is not ASCII' do
+        dir = File.join(tmpdir, "my v\u00E9nv")
+        FileUtils.mkdir_p(dir)
+        mounts(dir.gsub(' ', '\\\\040'))
+        expect(provider.send(:mount_point?, dir)).to be true
+      end
+
+      it 'is false for the parent of a mount point, for a directory in it, and for a similar name' do
+        mounts("#{tmpdir}/app/venv")
+        FileUtils.mkdir_p(File.join(tmpdir, 'app', 'venv', 'bin'))
+        FileUtils.mkdir_p(File.join(tmpdir, 'app', 'venv2'))
+        expect(['app', 'app/venv/bin', 'app/venv2', 'app/venv'].map { |d| provider.send(:mount_point?, File.join(tmpdir, d)) }).to eq([false, false, false, true])
+      end
+
+      it 'compares the device with that of the parent when there is no /proc' do
+        allow(File).to receive(:binread).with('/proc/self/mountinfo').and_raise(Errno::ENOENT)
+        allow(File).to receive(:stat).and_call_original
+        expect(provider.send(:mount_point?, tmpdir)).to be false
+        allow(File).to receive(:stat).with(tmpdir).and_return(instance_double(File::Stat, dev: -1))
+        expect(provider.send(:mount_point?, tmpdir)).to be true
+      end
+    end
+
+    # The file resource makes a directory in place of the symlink at each run
+    it 'fails before the build when a file resource makes a directory at the path' do
+      file = Puppet::Type.type(:file).new(path: venv, ensure: :directory)
+      Puppet::Resource::Catalog.new.add_resource(file, resource)
+      before = active
+      expect { provider.sync_requirements }.to raise_error(Puppet::Error, %r{File\[#{venv}\] makes a directory at #{venv}.*links => follow.*atomic => false})
+      expect(commands).to be_empty
+      expect(build_dirs).to eq([before])
     end
 
     it 'removes the commit marker from the copy before it installs' do
@@ -631,7 +667,11 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       ['a name is written in another form', ['My_Pkg.Name==1'], ['my-pkg-name==2']],
       ['extras change', ['uvicorn[standard]==0.30.6'], ['uvicorn==0.31.0']],
       ['a version changes and the marker stays', ['six==1.16.0 ; python_version >= "3.9"'], ['six==1.17.0;python_version>="3.9"']],
-      ['hashes change with the version', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.17.0 \\', '--hash=sha256:bbb']],
+      ['hashes change with the version', ['six==1.16.0 --hash=sha256:aaa'], ['six==1.17.0 --hash=sha256:bbb']],
+      ['all hashes are removed', ['six==1.16.0 --hash=sha256:aaa'], ['six==1.16.0']],
+      ['the version changes for one marker', ['a==1;python_version<"3.8"', 'a==2;python_version>="3.8"'], ['a==1;python_version<"3.8"', 'a==3;python_version>="3.8"']],
+      # 0.1.x wrote each --hash as an item of its own
+      ['a package is added to a state of 0.1.x with hashes', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.16.0 --hash=sha256:aaa', 'idna==3 --hash=sha256:bbb']],
       ['a hash is added', ['six==1.16.0 --hash=sha256:aaa'], ['six==1.16.0 --hash=sha256:aaa --hash=sha256:bbb']],
       ['the same pip options stay', ['--index-url https://mirror.example/simple', 'six==1.16.0'],
        ['--index-url https://mirror.example/simple', 'six==1.17.0']],
@@ -642,10 +682,19 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
 
     [
-      # pip says "already satisfied" for the first four, so a copy would not get what a new venv gets
+      # pip says "already satisfied" for a package in each of the first eleven, so a copy would not get what a new venv gets
       ['a marker changes', ['six==1.16.0 ; python_version < "3.12"'], ['six==1.16.0 ; python_version < "3"'], %r{marker of a requirement changed: six}],
       ['a marker is added', ['idna==3.7', 'six==1.16.0'], ['idna==3.8', 'six==1.16.0 ; sys_platform == "win32"'], %r{marker of a requirement changed: six}],
-      ['a hash changes and the version stays', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.16.0 \\', '--hash=sha256:bbb'], %r{hash of a requirement changed}],
+      ['the first of two markers changes', ['a==1;python_version<"3.8"', 'a==2;python_version>="3.8"'], ['a==1;python_version<"3.12"', 'a==2;python_version>="3.8"'],
+       %r{marker of a requirement changed: a}],
+      ['one of two lines is removed', ['a==1;python_version<"3.8"', 'a==2;python_version>="3.8"'], ['a==2;python_version>="3.8"'], %r{marker of a requirement changed: a}],
+      ['a package gets its first hash, in the state of 0.1.x', ['idna==3', 'six==1.16.0 \\', '--hash=sha256:aaa'],
+       ['idna==3 --hash=sha256:bbb', 'six==1.16.0 --hash=sha256:aaa'], %r{which package a hash is for}],
+      ['a hash changes in the state of 0.1.x', ['six==1.16.0 \\', '--hash=sha256:aaa'], ['six==1.16.0 --hash=sha256:bbb'], %r{which package a hash is for}],
+      ['a hash changes, and the version of another package', ['idna==3 --hash=sha256:x', 'six==1.16.0 --hash=sha256:aaa'],
+       ['idna==4 --hash=sha256:y', 'six==1.16.0 --hash=sha256:bbb'], %r{hash of a requirement changed, and its version did not: six}],
+      ['one of two hashes is removed', ['six==1.16.0 --hash=sha256:aaa --hash=sha256:bbb'], ['Six[x] == 1.16.0 --hash=sha256:bbb'], %r{hash of a requirement changed.*: six}],
+      ['the first hash is added', ['six==1.16.0'], ['six==1.16.0 --hash=sha256:aaa'], %r{hash of a requirement changed.*: six}],
       ['a hash on the same line changes', ['six==1.16.0 --hash=sha256:aaa'], ['six==1.16.0 --hash=sha256:bbb'], %r{hash of a requirement changed}],
       ['a requirement is removed', ['idna==3.7', 'six==1.16.0'], ['six==1.16.0'], %r{removed: idna}],
       ['a requirement is replaced', ['six==1.16.0'], ['idna==3.7'], %r{removed: six}],

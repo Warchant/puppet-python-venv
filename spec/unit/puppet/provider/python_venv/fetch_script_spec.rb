@@ -426,9 +426,17 @@ server.serve_forever()
     end
 
     it 'does not get a file from a server that it does not trust' do
-      result = fetch(entry(tls_url, hash: sha256))
-      expect(result['errors'].first).to match(%r{certificate verify failed}i)
+      result = nil
+      # Without a wait: another request does not make the certificate correct
+      expect(sleeps { |shim| result = fetch(entry(tls_url, hash: sha256), attempts: nil, shim: shim) }).to eq([])
+      expect(result['errors'].first).to match(%r{certificate verify failed.*set --cert in pip_args}i)
       expect(File.exist?(stored)).to be false
+    end
+
+    it 'does not read an index page again when it does not trust the server' do
+      result = nil
+      expect(sleeps { |shim| result = run_script('--pip', args: ['-i', tls_url], attempts: nil, shim: shim) }).to eq([])
+      expect(result['errors'].first).to match(%r{certificate verify failed.*set --cert in pip_args}i)
     end
   end
 

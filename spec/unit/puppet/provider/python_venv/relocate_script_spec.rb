@@ -89,6 +89,14 @@ describe 'python_venv pip provider RELOCATE_SCRIPT' do
     expect(File.read(File.join(new, 'bin', 'activate'))).to include(new).and(satisfy { |s| !s.include?(old) })
   end
 
+  it 'does not change a path that ends with the old path' do
+    cfg = File.join(new, 'pyvenv.cfg')
+    others = ["/srv#{old}", "/\u00E9#{old}", "#{old}@2", "#{old}\u00E9"]
+    File.write(cfg, "home = #{others.join(' ')}\nx = '#{old}' \"#{old}\" (#{old}):#{old}\n")
+    relocate
+    expect(File.read(cfg)).to eq("home = #{others.join(' ')}\nx = '#{new}' \"#{new}\" (#{new}):#{new}\n")
+  end
+
   it 'does not change a longer path that starts with the old path' do
     cfg = File.join(new, 'pyvenv.cfg')
     File.write(cfg, "home = #{old}thon3.11/bin\ncommand = #{old}thon3.11/bin/python3 -m venv #{old}\nprompt = #{old}.x #{old}-y #{old}/z\n")

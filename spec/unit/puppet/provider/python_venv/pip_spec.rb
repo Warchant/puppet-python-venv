@@ -362,6 +362,38 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
   end
 
+  describe 'a venv path that is a mount point' do
+    let(:commands) { [] }
+
+    before(:each) do
+      make_venv(venv)
+      allow(provider).to receive(:mount_point?).with(venv).and_return(true)
+      allow(provider).to receive(:execute) { |cmd, _| commands << cmd }
+    end
+
+    [true, false].each do |atomic|
+      context "with atomic => #{atomic}" do
+        let(:resource_params) { super().merge(atomic: atomic) }
+
+        ['create', 'sync_requirements', 'destroy'].each do |action|
+          it "fails before #{action} builds or deletes anything" do
+            File.delete(File.join(venv, 'pyvenv.cfg')) if action == 'create'
+            before = Dir.glob(File.join(tmpdir, '**', '*'), File::FNM_DOTMATCH).sort
+            expect { provider.public_send(action) }.to raise_error(Puppet::Error, %r{#{venv} is a mount point.* one directory higher, at #{tmpdir}\z})
+            expect(commands).to be_empty
+            expect(Dir.glob(File.join(tmpdir, '**', '*'), File::FNM_DOTMATCH).sort).to eq(before)
+          end
+        end
+      end
+    end
+
+    it 'does not matter for a symlink to a build' do
+      FileUtils.mv(venv, "#{venv}.real")
+      File.symlink("#{venv}.real", venv)
+      expect { provider.destroy }.not_to raise_error
+    end
+  end
+
   describe '#free_space' do
     # A long device name, and spaces in the mount point
     [["Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 14384136 11244904 2386864 83% /\n", 2_386_864 * 1024],
