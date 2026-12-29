@@ -158,13 +158,12 @@ def main():
                 continue
             if not rows:
                 err('%s: RECORD is empty' % path)
-                continue
             for row in rows:
                 if len(row) != 3:
                     err('%s: malformed RECORD row %r' % (path, row))
                     continue
                 rel, digest, size = row
-                target = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(root, rel))
+                target = os.path.normpath(os.path.join(root, rel))  # an absolute path stays as it is
                 files += 1
                 try:
                     st = os.stat(target)
@@ -244,7 +243,7 @@ def rewrite(path, src, dst, whole):
         data = f.read()
     if whole:
         new = data.replace(src, dst)
-    elif data.startswith(b'#!'):
+    else:
         # pip writes one shebang line, or for a long path a /bin/sh line and an exec line
         lines = data.split(b'\n', 2)
         if lines[0].startswith(b'#!' + src + b'/'):
@@ -252,8 +251,6 @@ def rewrite(path, src, dst, whole):
         elif len(lines) > 1 and lines[0] == b'#!/bin/sh' and lines[1].startswith(b"'''exec'"):
             lines[1] = lines[1].replace(src, dst)
         new = b'\n'.join(lines)
-    else:
-        return False
     if new == data:
         return False
     replace_file(path, new)
@@ -281,7 +278,7 @@ def update_record(root, record, changed):
     for row in rows:
         if len(row) != 3:
             continue
-        target = row[0] if os.path.isabs(row[0]) else os.path.normpath(os.path.join(root, row[0]))
+        target = os.path.normpath(os.path.join(root, row[0]))  # an absolute path stays as it is
         if os.path.realpath(target) not in changed:
             continue
         with open(target, 'rb') as f:
@@ -313,9 +310,7 @@ def main():
             continue
         if rewrite(path, src, dst, name.lower().startswith('activate')):
             changed.add(os.path.realpath(path))
-    cfg = os.path.join(venv, 'pyvenv.cfg')
-    if os.path.isfile(cfg):
-        rewrite(cfg, src, dst, True)
+    rewrite(os.path.join(venv, 'pyvenv.cfg'), src, dst, True)
 
     records = 0
     for root in site_packages(venv):
@@ -348,10 +343,10 @@ sys.exit(0 if result['ok'] else 1)
   #   is for, also after a redirect.
   # * With --pip in place of the report: stores the newest pip for this python. A venv starts
   #   with the pip that python has, which can be too old to resolve on a bad link.
-  # Stdlib only. argv: <wheel_dir> <report.json or --pip> [<ca file> [<attempts> [<backoff s>]]].
+  # Stdlib only. argv: <wheel_dir> <report.json or --pip> <ca file or ''> [<attempts> <backoff s>].
   # Prints one JSON object; exit 0 only when every file is present.
   const_set(:FETCH_SCRIPT, <<-'PYTHON')
-import ast, base64, gzip, hashlib, json, netrc, os, re, shutil, ssl, subprocess, sys, tarfile, time, zipfile
+import ast, base64, functools, gzip, hashlib, json, netrc, os, re, shutil, ssl, subprocess, sys, tarfile, time, zipfile
 from html.parser import HTMLParser
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -381,7 +376,7 @@ class NotThere(Fatal):
 
 def plan(report):
     """Pure: the files to store, the entries that are not files, and the errors."""
-    items, skipped, errors, seen = [], [], [], set()
+    items, skipped, errors = [], [], []
     for entry in report.get('install', []):
         info = entry.get('download_info') or {}
         url = info.get('url') or ''
@@ -395,9 +390,6 @@ def plan(report):
                 or parts.scheme not in ('http', 'https', 'file')):
             errors.append('%s: not a file that can be stored' % url)
             continue
-        if name in seen:
-            continue
-        seen.add(name)
         hashes = dict(archive.get('hashes') or {})
         if not hashes and '=' in (archive.get('hash') or ''):
             algo, _, digest = archive['hash'].partition('=')
@@ -422,7 +414,8 @@ def without_login(url):
 
 
 def parse_pip_args(args):
-    """Pure: (option, URL) of each package source in pip arguments."""
+    """Pure: (option, URL) of each package source in pip arguments, the last one first: pip
+    uses the last --index-url."""
     names = {'-i': 'index-url', '-f': 'find-links'}
     sources, option = [], None
     for arg in args:
@@ -434,23 +427,23 @@ def parse_pip_args(args):
             sources.append((name[2:], value))
         else:
             option = names.get(arg, arg[2:])
-    return sources
+    return sources[::-1]
 
 
 def parse_pip_config(text):
-    """Pure: (option, URL) of each package source in the output of `pip config list`. The
-    PIP_* variables are first, as they have priority over the files."""
-    sources = []
-    for line in sorted(text.splitlines(), key=lambda n: not n.startswith(':env:')):
+    """Pure: (option, URL) of each package source in the output of `pip config list`, in the
+    order of priority for `pip install`: PIP_* variables, [install], [global]."""
+    sources = {':env:': [], 'install': [], 'global': []}
+    for line in text.splitlines():
         key, _, value = line.partition('=')
-        option = key.rsplit('.', 1)[-1]
-        if option not in ('index-url', 'extra-index-url', 'find-links'):
+        section, _, option = key.partition('.')
+        if section not in sources or option not in ('index-url', 'extra-index-url', 'find-links'):
             continue
         try:
-            sources += [(option, url) for url in str(ast.literal_eval(value)).split()]
+            sources[section] += [(option, url) for url in str(ast.literal_eval(value)).split()]
         except (ValueError, SyntaxError):
             pass
-    return sources
+    return sources[':env:'] + sources['install'] + sources['global']
 
 
 def index_logins(urls):
@@ -484,9 +477,10 @@ def netrc_login(host):
         entry = netrc.netrc(path).authenticators(host) if path else None
     except (netrc.NetrcParseError, OSError, ValueError):
         return None
-    return (entry[0] or entry[1] or '', entry[2] or '') if entry else None
+    return (entry[0] or '', entry[2] or '') if entry else None
 
 
+@functools.lru_cache(maxsize=None)  # a start of pip can need a second
 def pip_output(*args):
     """The output of a pip command that uses no network, or '' if it fails."""
     try:
@@ -526,7 +520,7 @@ def supports(requires, python):
             continue
         want = tuple(int(n) for n in m.group(2).split('.'))
         have = python[:len(want)] if m.group(3) else python
-        want = want if m.group(3) else (want + (0, 0, 0))[:3]
+        want = want if m.group(3) else (want + (0, 0))[:3]
         if not {'>=': have >= want, '<=': have <= want, '==': have == want,
                 '!=': have != want, '>': have > want, '<': have < want}[m.group(1)]:
             return False
@@ -541,7 +535,7 @@ def newest_pip(links, page, python):
         m = re.match(r'pip-(\d+(?:\.\d+)*)-py3-none-any\.whl$', url.rsplit('/', 1)[-1])
         if m and 'data-yanked' not in link and supports(link.get('data-requires-python'), python):
             algo, _, digest = fragment.partition('=')
-            info = {'url': url, 'archive_info': {'hashes': {algo: digest} if digest else {}}}
+            info = {'url': url, 'archive_info': {'hashes': {algo: digest}}}
             found.append((tuple(int(n) for n in m.group(1).split('.')), {'download_info': info}))
     return max(found, key=lambda n: n[0], default=None)
 
@@ -598,10 +592,9 @@ def cached_file(cache_dir, url):
 def copy_from_pip_cache(item, part):
     """True when the part file is now the complete file. Only for a file with a hash: without
     one, a new file with the same URL cannot be told from the old one in the cache."""
-    if not item['digest'] or item['local'] or os.path.exists(part):
+    if not item['digest']:
         return False
-    cache_dir = pip_output('cache', 'dir').strip()
-    body = cached_file(cache_dir, item['url']) if cache_dir else ''
+    body = cached_file(pip_output('cache', 'dir').strip(), item['url'])
     if not os.path.isfile(body) or check(body, item):
         return False
     shutil.copyfile(body, part)
@@ -708,14 +701,13 @@ def fetch_once(opener, item, part):
                 while True:
                     # read1 gives the data that is there. read waits for a full block, and
                     # loses all of it when the connection breaks.
-                    chunk = resp.read1(PROGRESS) if hasattr(resp, 'read1') else resp.read(PROGRESS)
+                    chunk = resp.read1(PROGRESS)
                     if not chunk:
                         break
                     f.write(chunk)
                     f.flush()  # so a kill loses nothing
                     got += len(chunk)
             finally:
-                f.flush()
                 os.fsync(f.fileno())
         if length is not None and got < int(length):
             raise OSError('connection closed after %d of %s bytes' % (got, length))
@@ -792,12 +784,10 @@ def remove_stale_parts(incoming):
 
 def main():
     wheel_dir, report_path = sys.argv[1], sys.argv[2]
-    cafile = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
-    attempts = int(sys.argv[4]) if len(sys.argv) > 4 else MAX_ATTEMPTS
-    base = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
+    attempts, base = (int(sys.argv[4]), float(sys.argv[5])) if len(sys.argv) > 4 else (MAX_ATTEMPTS, 1.0)
 
     sources = pip_sources()
-    context = ssl.create_default_context(cafile=cafile)
+    context = ssl.create_default_context(cafile=sys.argv[3] or None)
     opener = build_opener(HTTPSHandler(context=context), Login(index_logins(url for _, url in sources)))
     if report_path == '--pip':
         try:
@@ -898,8 +888,7 @@ sys.exit(0 if result['ok'] else 1)
 
   def create
     if finish_interrupted_switch && exists?
-      sync_requirements
-      remove_stale_builds # the venv that the finished switch replaced
+      sync_requirements # this also removes the venv that the finished switch replaced
     else
       rebuild('venv is missing or incomplete')
     end
@@ -1017,12 +1006,10 @@ sys.exit(0 if result['ok'] else 1)
              rescue JSON::ParserError
                nil
     end
-    status = output.respond_to?(:exitstatus) ? output.exitstatus : nil
-
     unless result.is_a?(Hash)
-      return { 'ok' => false, 'errors' => ["verifier produced no result (exit status #{status.inspect})"] }
+      return { 'ok' => false, 'errors' => ["verifier produced no result (exit status #{output.exitstatus})"] }
     end
-    result['ok'] = false unless status == 0
+    result['ok'] = false unless output.exitstatus == 0
     result
   rescue StandardError => e
     { 'ok' => false, 'errors' => ["verifier could not run: #{e.message}"] }
@@ -1078,10 +1065,6 @@ sys.exit(0 if result['ok'] else 1)
       end
     end
     result
-  end
-
-  def requirements?
-    !resource[:requirements].empty? || !resource[:requirements_files].empty?
   end
 
   def compute_out_of_sync_reason
@@ -1158,7 +1141,6 @@ sys.exit(0 if result['ok'] else 1)
     end
 
     write_state(calculate_expected_state, result)
-    @out_of_sync_reason = nil
     Puppet.info("Python venv #{venv_path}: existing venv verified and adopted")
     true
   end
@@ -1268,7 +1250,7 @@ sys.exit(0 if result['ok'] else 1)
     if resource[:requirements].empty? && File.exist?(individual_requirements_file)
       File.delete(individual_requirements_file)
     end
-    install_all_requirements(true, pip: copy_pip(venv_dir), &before_install) if requirements?
+    install_all_requirements(true, pip: copy_pip(venv_dir), &before_install)
   end
 
   # Returns the directory, or nil (and deletes the copy) when it cannot be committed
@@ -1316,8 +1298,7 @@ sys.exit(0 if result['ok'] else 1)
       FileUtils.mkdir_p(builds_dir)
       remove_path(tmp)
       execute(['cp', '-a', source, tmp], failonfail: true, combine: true)
-      marker = File.join(tmp, '.requirements_state')
-      File.delete(marker) if File.exist?(marker)
+      File.delete(File.join(tmp, '.requirements_state'))
       execute([File.join(tmp, 'bin', 'python'), '-I', '-c', self.class::RELOCATE_SCRIPT, tmp, source, staging],
               failonfail: true, combine: true)
       File.rename(tmp, staging)
@@ -1360,7 +1341,7 @@ sys.exit(0 if result['ok'] else 1)
     @build_dir = dir
 
     create_venv
-    install_all_requirements(use_cache) if requirements?
+    install_all_requirements(use_cache)
     flush_to_disk
 
     result = run_verifier('hash')
@@ -1631,6 +1612,8 @@ sys.exit(0 if result['ok'] else 1)
       files_to_install << individual_requirements_file
     end
 
+    return if files_to_install.empty?
+
     groups = resource[:combined] ? [files_to_install] : files_to_install.map { |f| [f] }
     groups.each do |files|
       if resource[:wheel_dir]
@@ -1683,10 +1666,8 @@ sys.exit(0 if result['ok'] else 1)
   #    and no network is used.
   # 2. Otherwise pip resolves with the index (pip_args) and writes a report with the URL
   #    and hash of each file. FETCH_SCRIPT stores the missing files.
-  def fill_wheel_dir(targets, pip, hashes: false)
+  def fill_wheel_dir(targets, pip, hashes:)
     wheel_dir = resource[:wheel_dir]
-    FileUtils.mkdir_p(wheel_dir)
-
     resolve = pip + ['install', '--dry-run', '--quiet'] + targets
 
     if command_ok?(resolve + install_pip_args)
@@ -1704,20 +1685,16 @@ sys.exit(0 if result['ok'] else 1)
       File.delete(report) if File.exist?(report)
     end
 
-    sources = Array(result['sources'])
-    return if sources.empty?
-    if hashes
-      # pip compares the hash of the file that it installs, and a local wheel has another one
-      Puppet.debug("Python venv #{venv_path}: hash-checking mode, no wheels are built from #{sources.join(', ')}")
-    else
-      sources.each { |source| build_wheel(source, pip) }
-    end
+    # pip compares the hash of the file that it installs, and a local wheel has another one
+    return if hashes
+
+    Array(result['sources']).each { |source| build_wheel(source, pip) }
   end
 
-  # Run the fetch step for a pip report, or for --pip. Raises when a file is missing after it.
+  # Run the fetch step for a pip report, or for --pip. It creates wheel_dir when necessary.
+  # Raises when a file is missing after it.
   def store_files(report)
     wheel_dir = resource[:wheel_dir]
-    FileUtils.mkdir_p(wheel_dir)
     result = run_fetch(wheel_dir, report)
     { 'downloaded' => 'downloaded', 'cached' => 'copied from the pip cache' }.each do |key, text|
       names = Array(result[key])
@@ -1755,7 +1732,7 @@ sys.exit(0 if result['ok'] else 1)
   rescue Puppet::ExecutionFailure => e
     raise self.class::DownloadError, "Failed to build a wheel from #{source}: #{e.message}; the source archive is kept, and the next run builds again"
   ensure
-    remove_path(tmp) if tmp
+    remove_path(tmp)
   end
 
   # Does pip check a hash for each package? One `--hash` in a file is sufficient.
@@ -1797,10 +1774,7 @@ sys.exit(0 if result['ok'] else 1)
   end
 
   def command_ok?(cmd)
-    output = execute(cmd, failonfail: false, combine: true)
-    output.respond_to?(:exitstatus) && output.exitstatus == 0
-  rescue Puppet::ExecutionFailure
-    false
+    execute(cmd, failonfail: false, combine: true).exitstatus == 0
   end
 
   # `fast-deps` makes pip read the metadata of a wheel with HTTP Range requests when the
@@ -1837,7 +1811,7 @@ sys.exit(0 if result['ok'] else 1)
     result = JSON.parse(output.to_s)
     return { 'ok' => false, 'errors' => ['wheel fetch produced no result'] } unless result.is_a?(Hash)
 
-    result['ok'] = false unless output.respond_to?(:exitstatus) && output.exitstatus == 0
+    result['ok'] = false unless output.exitstatus == 0
     result
   rescue StandardError => e
     { 'ok' => false, 'errors' => ["wheel fetch could not run: #{e.message}"] }

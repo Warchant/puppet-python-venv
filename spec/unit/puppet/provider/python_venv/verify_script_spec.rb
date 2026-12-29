@@ -64,10 +64,12 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
     expect(result['exitstatus']).to eq(0)
   end
 
-  def expect_failure(result, pattern)
+  # One defect gives one error
+  def expect_failure(result, pattern, count: 1)
     expect(result['ok']).to be false
     expect(result['exitstatus']).to eq(1)
     expect(result['errors'].join("\n")).to match(pattern)
+    expect(result['error_count']).to eq(count)
   end
 
   context 'with a valid venv' do
@@ -126,6 +128,11 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
       File.write(target, "print('hellO world')\n")
       expect_ok(verify('size'))
       expect_failure(verify('hash'), %r{pkg/mod\.py: sha256 mismatch})
+    end
+
+    it 'gives one error for a truncated file in hash mode' do
+      File.write(target, 'print(')
+      expect_failure(verify('hash'), %r{size 6, expected 21})
     end
 
     it 'detects a missing file' do
@@ -227,9 +234,7 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
 
     it 'fails closed on a non-numeric size' do
       add_dist('pkg', '1.0', {}, record: "pkg-1.0.dist-info/RECORD,,abc\n")
-      result = verify('size')
-      expect(result['ok']).to be false
-      expect(result['errors'].first).to match(%r{verifier crashed})
+      expect_failure(verify('size'), %r{verifier crashed})
     end
   end
 
@@ -253,7 +258,9 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
 
     it 'rejects METADATA without a Version' do
       add_dist('pkg', '1.0', { 'pkg/x.py' => 'x' }, metadata: "Metadata-Version: 2.1\nName: pkg\n")
-      expect_failure(verify('size'), %r{METADATA has no Name/Version})
+      result = verify('size')
+      expect_failure(result, %r{METADATA has no Name/Version})
+      expect(result['distributions']).to eq([])
     end
 
     it 'rejects a zero-sized METADATA' do
@@ -281,7 +288,8 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
     end
 
     it 'rejects an interpreter that is not running inside a venv' do
-      expect_failure(verify('size', python: python3), %r{not running inside a venv})
+      result = verify('size', python: python3)
+      expect_failure(result, %r{not running inside a venv}, count: result['errors'].size)
     end
 
     it 'fails when site-packages is missing (e.g. after a python minor upgrade)' do
@@ -316,6 +324,7 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
         add_egg_info({ '../old.py' => "VALUE = 1\n", '../../../../bin/old-script' => '#!x' })
         result = verify(mode)
         expect_ok(result)
+        expect(result['files']).to eq(3)
         expect(result['distributions']).to eq(['old-pkg==1.0'])
         expect(result['legacy']).to eq(['old-pkg==1.0'])
         lib = site_packages.delete_prefix("#{venv}/")
@@ -346,7 +355,9 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
 
     it 'rejects one without a version' do
       add_egg_info({}, pkg_info: "Metadata-Version: 1.0\nName: old\n")
-      expect_failure(verify('size'), %r{PKG-INFO has no Name/Version})
+      result = verify('size')
+      expect_failure(result, %r{PKG-INFO has no Name/Version})
+      expect(result['distributions'] + result['legacy']).to eq([])
     end
 
     it 'accepts one without a file list, and an egg-info that is one file' do

@@ -6,6 +6,7 @@ require 'fileutils'
 require 'open3'
 require 'base64'
 require 'digest'
+require 'support/python_shims'
 
 # Runs the provider's inline RELOCATE_SCRIPT with a real python3 against a copy of a
 # small venv (python3 -m venv --without-pip: fast, no network).
@@ -14,7 +15,7 @@ describe 'python_venv pip provider RELOCATE_SCRIPT' do
   let(:python3) { Puppet::Util.which('python3') }
   let(:tmpdir) { Dir.mktmpdir('relocate_script_spec') }
   let(:old) { File.join(tmpdir, 'old') }
-  let(:new) { File.join(tmpdir, 'new') }
+  let(:new) { File.join(tmpdir, 'new-with-another-length') }
   let(:tool) { "#!#{old}/bin/python\nimport sys\nprint(sys.prefix)\n" }
   let(:long_tool) { "#!/bin/sh\n'''exec' \"#{old}/bin/python\" \"$0\" \"$@\"\n' '''\nprint('#{old}')\n" }
 
@@ -107,12 +108,65 @@ describe 'python_venv pip provider RELOCATE_SCRIPT' do
     expect(record_rows).to include(['../../../bin/tool', record_hash(new_tool), new_tool.bytesize.to_s])
     expect(record_rows).to include(['tools.py', record_hash("PATH = '#{old}'\n"), "PATH = '#{old}'\n".bytesize.to_s])
     expect(record_rows.last).to eq(['tools-1.0.dist-info/RECORD', '', ''])
+    expect(File.binread(File.join(site_packages(new), 'tools-1.0.dist-info', 'RECORD'))).not_to include("\r")
   end
 
   it 'proves the RECORD update is needed: a rewritten script without it fails verification' do
     path = File.join(new, 'bin', 'tool')
     File.write(path, File.read(path).sub(old, new))
     expect(verify['ok']).to be false
+  end
+
+  it 'rewrites pyvenv.cfg' do
+    cfg = File.join(new, 'pyvenv.cfg')
+    File.write(cfg, "#{File.read(cfg)}command = python3 -m venv #{old}\n")
+    relocate
+    expect(File.read(cfg)).to include("command = python3 -m venv #{new}\n").and(satisfy { |s| !s.include?(old) })
+  end
+
+  it 'keeps the line ends of RECORD, and rows without a hash and a size' do
+    record = File.join(site_packages(new), 'tools-1.0.dist-info', 'RECORD')
+    rows = File.read(record).lines(chomp: true).map { |l| l.sub(%r{(/long-tool),.*}, '\\1,,') }
+    File.binwrite(record, "#{rows.join("\r\n")}\r\n")
+    expect(relocate).to include('ok' => true, 'records' => 1)
+    new_tool = tool.sub(old, new)
+    expected = rows.map { |l| l.start_with?('../../../bin/tool,') ? "../../../bin/tool,#{record_hash(new_tool)},#{new_tool.bytesize}" : l }
+    expect(File.binread(record)).to eq("#{expected.join("\r\n")}\r\n")
+  end
+
+  it 'leaves a malformed RECORD row for the verification' do
+    record = File.join(site_packages(new), 'tools-1.0.dist-info', 'RECORD')
+    File.write(record, "../../../bin/tool,bad\n", mode: 'a')
+    expect(relocate).to include('ok' => true, 'records' => 1)
+    expect(verify['errors'].join).to match(%r{malformed RECORD row})
+  end
+
+  it 'does not change a link in bin/ or its target, and accepts other files there' do
+    bin = File.join(new, 'bin')
+    outside = File.join(tmpdir, 'outside')
+    File.write(outside, tool)
+    File.symlink(outside, File.join(bin, 'link'))
+    Dir.mkdir(File.join(bin, 'directory'))
+    File.write(File.join(bin, 'one-line'), '#!/bin/sh')
+    File.write(File.join(bin, 'two-lines'), "#!/bin/sh\n'''exec' \"#{old}/bin/python\"")
+    expect(relocate['ok']).to be true
+    expect(File.readlink(File.join(bin, 'link'))).to eq(outside)
+    expect(File.read(outside)).to eq(tool)
+    expect(File.read(File.join(bin, 'two-lines'))).to include(new)
+  end
+
+  it 'accepts a venv without lib64, and a dist-info without RECORD' do
+    FileUtils.rm_f(File.join(new, 'lib64'))
+    Dir.mkdir(File.join(site_packages(new), 'other-1.0.dist-info'))
+    expect(relocate).to include('ok' => true, 'records' => 1)
+  end
+
+  it 'writes a file to the disk before it replaces the old one' do
+    trace = File.join(tmpdir, 'trace')
+    expect(run_script(PythonShims.disk(trace) + provider_class::RELOCATE_SCRIPT, new, old, new)['ok']).to be true
+    calls = PythonShims.calls(trace)
+    expect(calls.size).to be >= 8
+    calls.each_slice(2) { |fsync, replace| expect([fsync, replace.take(3)]).to eq([fsync, ['replace', *fsync.drop(1)]]) }
   end
 
   it 'changes nothing on a second run' do

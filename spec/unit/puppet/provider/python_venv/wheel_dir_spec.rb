@@ -33,7 +33,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   let(:index_ok) { true }
   let(:fetch_result) { { 'ok' => true, 'present' => [], 'downloaded' => ['six-1.16.0-py2.py3-none-any.whl'], 'errors' => [] } }
   let(:report_at_fetch) { [] }
-  let(:fetch_environment) { [] }
+  let(:fetch_options) { [] }
   let(:built_wheels) { ['src-1.0-py3-none-any.whl'] }
   let(:build_ok) { true }
   let(:pip_wheel) { 'pip-26.3-py3-none-any.whl' }
@@ -64,7 +64,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
 
   def build(cmd)
     dir = cmd[cmd.index('--wheel-dir') + 1]
-    built_wheels.each { |f| File.write(File.join(dir, f), 'wheel') }
+    built_wheels.each { |f| File.write(File.join(dir, f), 'wheel', perm: 0o600) }
     output('', build_ok ? 0 : 1)
   end
 
@@ -91,7 +91,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     allow(provider).to receive(:run_verifier).and_return(verifier_ok)
     allow(provider).to receive(:execute) do |cmd, opts|
       commands << cmd
-      fetch_environment << opts[:custom_environment] if cmd.include?(described_class::FETCH_SCRIPT)
+      fetch_options << opts if cmd.include?(described_class::FETCH_SCRIPT)
       if cmd[1..2] == ['-m', 'venv']
         FileUtils.mkdir_p(File.join(cmd.last, 'bin'))
         ['bin/python', 'bin/pip', 'bin/activate', 'pyvenv.cfg'].each do |f|
@@ -132,6 +132,23 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(Dir.exist?(wheel_dir)).to be true
     end
 
+    it 'says which files it stored' do
+      allow(Puppet).to receive(:notice)
+      expect(Puppet).to receive(:notice).with(%r{downloaded 1 files}).once
+      expect(Puppet).not_to receive(:notice).with(%r{copied from the pip cache})
+      provider.create
+    end
+
+    it 'says which files it stored from the pip cache' do
+      fetch_result['cached'] = ['idna-3.7-py3-none-any.whl', 'wheel-0.43.0-py3-none-any.whl']
+      messages = []
+      allow(Puppet).to receive(:notice) { |text| messages << text }
+      provider.create
+      expect(messages.grep(%r{#{wheel_dir}}).map { |m| m.sub(%r{.*?: }, '') })
+        .to eq(["downloaded 1 files to #{wheel_dir}: six-1.16.0-py2.py3-none-any.whl",
+                "copied from the pip cache 2 files to #{wheel_dir}: idna-3.7-py3-none-any.whl, wheel-0.43.0-py3-none-any.whl"])
+    end
+
     it 'gives the report to the fetch step and deletes it afterwards' do
       provider.create
       expect(report_at_fetch).to eq([true])
@@ -145,6 +162,15 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(Puppet).to receive(:warning).with(%r{no fast-deps feature.*does not continue after a network failure})
         provider.create
         expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_fast, :resolve, :fetch, :install])
+      end
+
+      context 'when it cannot resolve' do
+        let(:index_ok) { false }
+
+        it 'fails before any download or install' do
+          expect { provider.create }.to raise_error(described_class::DownloadError, %r{Failed to resolve requirements})
+          expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_fast, :resolve])
+        end
       end
     end
 
@@ -186,6 +212,14 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       end
     end
 
+    context 'when the fetch step prints another JSON value' do
+      before(:each) { allow(self).to receive(:fetch).and_return(output('[]', 0)) }
+
+      it 'fails closed' do
+        expect { provider.create }.to raise_error(Puppet::Error, %r{wheel fetch produced no result})
+      end
+    end
+
     context 'when the fetch step says ok but exits with an error' do
       before(:each) { allow(self).to receive(:fetch).and_return(output('{"ok": true}', 1)) }
 
@@ -196,7 +230,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
 
     ['--cert', '--cert='].each do |form|
       context "with #{form} in pip_args" do
-        let(:pip_args) { (form == '--cert') ? ['--cert', '/etc/ca.pem'] : ['--cert=/etc/ca.pem'] }
+        let(:pip_args) { ['--pre', *((form == '--cert') ? ['--cert', '/etc/ca.pem'] : ['--cert=/etc/ca.pem']), '--prefer-binary'] }
 
         it 'gives the CA file to the fetch step' do
           provider.create
@@ -213,7 +247,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       it 'gives the sources to the fetch step in the environment, not on the command line' do
         provider.create
         sources = ['--index-url', 'https://u:secret@a.example/simple', '--extra-index-url=https://b.example/x', '-f', '/srv/pkgs']
-        expect(fetch_environment).to eq([{ 'PYTHON_VENV_SOURCES' => JSON.generate(sources) }])
+        # combine: a warning on stderr must not get into the JSON on stdout
+        expect(fetch_options).to eq([{ failonfail: false, combine: false, custom_environment: { 'PYTHON_VENV_SOURCES' => JSON.generate(sources) } }])
         expect(steps.find { |c| kind(c) == :fetch }.join(' ')).not_to include('secret')
       end
     end
@@ -230,7 +265,31 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(steps[3]).to eq([pip, 'wheel', '--quiet', '--no-deps', '--wheel-dir', build_dir, '--index-url', 'https://mirror.example/simple',
                                 '--cert=/etc/ca.pem', '--find-links', wheel_dir, File.join(wheel_dir, 'src-1.0.tar.gz')])
         expect(File.read(File.join(wheel_dir, 'src-1.0-py3-none-any.whl'))).to eq('wheel')
+        expect(File.stat(File.join(wheel_dir, 'src-1.0-py3-none-any.whl')).mode & 0o777).to eq(0o644)
         expect(File.exist?(build_dir)).to be false
+      end
+
+      it 'writes the wheel to the disk before it gets its name, and then the directory' do
+        built = File.join(build_dir, 'src-1.0-py3-none-any.whl')
+        target = File.join(wheel_dir, 'src-1.0-py3-none-any.whl')
+        allow(File).to receive(:open).and_call_original
+        allow(provider).to receive(:fsync_dir).and_call_original
+        expect(File).to receive(:open).with(built, File::RDONLY) { expect(File.exist?(target)).to be false }
+        expect(provider).to receive(:fsync_dir).with(wheel_dir) { expect(File.exist?(target)).to be true }
+        provider.create
+      end
+
+      context 'with all options for the connection in pip_args' do
+        let(:connection) do
+          ['--cert', 'a', '--client-cert', 'b', '--trusted-host=c', '--proxy', 'd', '--timeout', '9', '--retries=8', '--extra-index-url', 'e', '-f', 'f', '-i', 'g']
+        end
+        let(:pip_args) { [*connection, '--pre'] }
+
+        it 'gives them to pip wheel, and no other option' do
+          provider.create
+          expect(steps[3]).to eq([pip, 'wheel', '--quiet', '--no-deps', '--wheel-dir', build_dir, *connection, '--find-links', wheel_dir,
+                                  File.join(wheel_dir, 'src-1.0.tar.gz')])
+        end
       end
 
       it 'removes the leftovers of an interrupted build first' do
@@ -330,6 +389,19 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
           expect(commands.index(upgrade)).to be < commands.index { |c| c.include?('--report') }
         end
 
+        it 'fails when the new pip cannot be installed' do
+          original = method(:answer)
+          allow(self).to receive(:answer) { |cmd| (cmd == upgrade) ? output('', 1) : original.call(cmd) }
+          expect { provider.create }.to raise_error(described_class::DownloadError, %r{Failed to upgrade pip})
+          expect(commands.none? { |c| c.include?('--report') }).to be true
+        end
+
+        it 'gives no warning when the new pip is new enough' do
+          allow(self).to receive(:pip_version) { commands.include?(upgrade) ? 'pip 25.3 from /x' : 'pip 25.2 from /x' }
+          expect(Puppet).not_to receive(:warning)
+          provider.create
+        end
+
         it 'warns and continues when there is no newer pip for this python' do
           expect(Puppet).to receive(:warning).with(%r{no pip 25\.3 or newer for this python}).once
           expect { provider.create }.not_to raise_error
@@ -376,6 +448,11 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect { provider.create }.to raise_error(described_class::DownloadError)
       expect(commands.count { |c| c[1..2] == ['-m', 'venv'] }).to eq(1)
     end
+  end
+
+  it 'does not read a warning on stderr as the version of pip' do
+    expect(provider).to receive(:execute).with([pip, '--version'], failonfail: false, combine: false).and_return(output(pip_version, 0))
+    expect(provider.send(:pip_version, [pip])).to eq('26.3')
   end
 
   context 'when pip is 22.2' do

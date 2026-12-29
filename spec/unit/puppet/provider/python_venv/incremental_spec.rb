@@ -45,9 +45,11 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   # `python -m venv <dir>` and `cp -a <from> <to>` act on the disk; all other commands
   # are only recorded. `fail_on` makes the matching commands fail.
   def stub_execute(fail_on: nil)
-    allow(provider).to receive(:execute) do |cmd, _opts|
+    allow(provider).to receive(:execute) do |cmd, opts|
       commands << cmd
-      raise Puppet::ExecutionFailure, "#{cmd.first(4).join(' ')} failed" if fail_on&.call(cmd)
+      failed = fail_on&.call(cmd)
+      raise Puppet::ExecutionFailure, "#{cmd.first(4).join(' ')} failed" if failed && opts[:failonfail]
+      next Puppet::Util::Execution::ProcessOutput.new('failed', 1) if failed
       make_venv(cmd.last) if cmd[1..2] == ['-m', 'venv']
       FileUtils.cp_r(cmd[2], cmd[3]) if cmd[0..1] == ['cp', '-a']
       Puppet::Util::Execution::ProcessOutput.new((cmd.last == '--version') ? pip_version : '', 0)
@@ -341,8 +343,89 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
   end
 
+  context 'when the upgrade and the build from scratch fail' do
+    before(:each) { File.write(req_file, "six==1.17.0\n") }
+
+    it 'leaves no part of a copy, and does not use it' do
+      stub_execute(fail_on: ->(cmd) {
+        FileUtils.cp_r(cmd[2], cmd[3]) if cmd[0..1] == ['cp', '-a'] # for example the disk is full
+        cmd[0..1] == ['cp', '-a'] || cmd[1..2] == ['-m', 'venv']
+      })
+      expect { provider.sync_requirements }.to raise_error(Puppet::Error)
+      expect(commands.none? { |c| c.include?(described_class::RELOCATE_SCRIPT) }).to be true
+      expect(build_dirs).to eq([active])
+    end
+
+    it 'leaves no copy that failed too many times' do
+      stub_execute(fail_on: ->(cmd) { pip_install?(cmd) })
+      described_class::MAX_INCREMENTAL_ATTEMPTS.times { expect { next_run }.to raise_error(Puppet::Error, %r{the copy .* is kept}) }
+      expect(build_dirs.size).to eq(2)
+      expect { next_run }.to raise_error(Puppet::Error)
+      expect(from_scratch?).to be true
+      expect(build_dirs).to eq([active])
+    end
+  end
+
+  it 'builds from scratch when pip damages a file that no RECORD has' do
+    File.write(req_file, "six==1.17.0\n")
+    stub_execute(fail_on: ->(cmd) { File.write(File.join(provider.venv_dir, 'bin', 'activate'), '') && false if pip_install?(cmd) && !from_scratch? })
+    provider.sync_requirements
+    expect(from_scratch?).to be true
+    expect(File.size(File.join(venv, 'bin', 'activate'))).to be > 0
+  end
+
+  it 'deletes the file of the individual requirements when they are all in a file now' do
+    resource[:requirements] = []
+    File.write(req_file, "six==1.16.0\nrequests==2.28.1\n")
+    provider.sync_requirements
+    expect(from_scratch?).to be false
+    expect(commands.find { |c| pip_install?(c) }.count('-r')).to eq(1)
+    expect(File.exist?(File.join(venv, '.individual_requirements.txt'))).to be false
+  end
+
+  # The requirements are the same: a copy would keep the difference
+  it 'builds from scratch when only the installed packages are different' do
+    verifier_results.replace([verifier_ok.merge('distributions' => ['extra==1.0', 'six==1.16.0']), verifier_ok])
+    provider.sync_requirements
+    expect(from_scratch?).to be true
+    expect(commands.none? { |c| c.first == 'cp' }).to be true
+  end
+
+  it 'builds from scratch when the path is a symlink to a venv in another place' do
+    other = File.join(tmpdir, 'other')
+    FileUtils.cp_r(File.join(builds, active), other)
+    File.delete(venv)
+    File.symlink(other, venv)
+    File.write(req_file, "six==1.17.0\n")
+    provider.sync_requirements
+    expect(from_scratch?).to be true
+    expect(commands.none? { |c| c.first == 'cp' }).to be true
+    expect(File.exist?(File.join(other, 'bin', 'pip'))).to be true
+  end
+
+  it 'never upgrades the active build in its own directory' do
+    File.write(req_file, "six==1.17.0\n")
+    provider.sync_requirements
+    name = active
+    marker = File.join(venv, '.requirements_state')
+    File.write(marker, File.read(marker).gsub('1.17.0', '1.16.0'))
+    next_run
+    expect(from_scratch?).to be true
+    expect(active).not_to eq(name)
+  end
+
+  it 'builds from scratch when the marker has no interpreter' do
+    marker = File.join(venv, '.requirements_state')
+    File.write(marker, JSON.generate(JSON.parse(File.read(marker)).merge('interpreter' => nil)))
+    File.write(req_file, "six==1.17.0\n")
+    provider.sync_requirements
+    expect(from_scratch?).to be true
+  end
+
   it 'builds from scratch when a requirement is removed' do
     File.write(req_file, "idna==3.7\n")
+    allow(Puppet).to receive(:notice)
+    expect(Puppet).to receive(:notice).with(%r{no incremental upgrade \(requirements were removed: six\)})
     provider.sync_requirements
     expect(from_scratch?).to be true
     expect(commands.none? { |c| c.first == 'cp' }).to be true
@@ -350,6 +433,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
 
   it 'builds from scratch when the venv is rebuilt for another reason' do
     File.delete(File.join(venv, '.requirements_state'))
+    allow(Puppet).to receive(:notice)
+    expect(Puppet).not_to receive(:notice).with(%r{no incremental upgrade})
     provider.sync_requirements
     expect(from_scratch?).to be true
     expect(commands.none? { |c| c.first == 'cp' }).to be true
@@ -388,6 +473,10 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       it "blocks an upgrade when #{description}" do
         expect(provider.incremental_blocker(inputs(old), inputs(new))).to match(reason)
       end
+    end
+
+    it 'blocks an upgrade when a line has no name' do
+      expect(provider.incremental_blocker(inputs(['six==1.16.0']), inputs(['six==1.16.0', '==1.0']))).to match(%r{cannot be compared: ==1\.0})
     end
 
     it 'blocks an upgrade when an individual requirement is removed' do
