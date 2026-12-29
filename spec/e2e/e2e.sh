@@ -175,6 +175,19 @@ check_mode '  ... to the layout of this mode' "$(layout)" symlink directory
 check_mode '  ... with the number of builds' "$(builds)" 1 0
 check '  ... next run is a no-op' "$(apply)" 0
 
+# --- a run that stopped in the middle of the first switch to atomic => true ------
+# The old directory is moved away, and the new symlink does not have its name yet
+if [ "$ATOMIC" = true ]; then
+  BUILD="$(basename "$(readlink "$VENV")")"
+  rm "$VENV"
+  cp -a "$WORK/.venv.builds/$BUILD" "$WORK/.venv.builds/retired-$BUILD"
+  check 'an interrupted switch is finished' "$(apply)" 2
+  check '  ... with the build that was ready' "$(basename "$(readlink "$VENV")")" "$BUILD"
+  check '  ... without a new build' "$(log_has 'building a new venv')" no
+  check '  ... and the old venv is removed' "$(builds)" 1
+  check '  ... next run is a no-op' "$(apply)" 0
+fi
+
 # --- adoption of venvs created by 0.1.0 ---------------------------------------
 if [ -n "${LEGACY_LIBDIR:-}" ]; then
   rm -rf "$VENV" "$WORK/.venv.builds"

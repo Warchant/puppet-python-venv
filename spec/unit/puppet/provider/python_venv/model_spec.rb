@@ -1,0 +1,586 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+require 'tmpdir'
+require 'fileutils'
+require 'timeout'
+
+# Model-based test of atomic => true, incremental => true with wheel_dir.
+#
+# A walk is a random sequence of steps: a Puppet run (with a good, bad or no network, and
+# sometimes a SIGKILL at a random point), a change of the requirements, damage to a file.
+# Each run is the real provider in a forked process, on a real directory. Only the
+# commands (python, pip, cp, sync) are simulated. After each step the disk is compared
+# with a small model of these requirements:
+#
+#   WORKS       a venv that worked is at the path at each moment of a run, whatever happens
+#   ALL_OR_NONE the venv has the old packages or the new ones, never a mix
+#   DONE        a successful run gives the declared packages, and the next run does nothing
+#   ONCE        no part of a file is downloaded twice
+#   OFFLINE     when wheel_dir has all files, a run succeeds and uses no network
+#   REUSE       a build from scratch occurs only when a copy is not possible
+#   CONVERGES   one good run repairs everything
+#   TERMINATES  each run ends
+#
+# MODEL_WALKS=<n> and MODEL_SEED=<n> make a long run. A failure prints the shortest walk.
+module PythonVenvModel
+  CORE = ['bin/python', 'bin/pip', 'bin/activate', 'pyvenv.cfg'].freeze
+  PARTS = 4 # parts of one download
+  OLD_PIP = '22.0' # too old for wheel_dir: it must be upgraded first
+  BUNDLED_PIP = '23.0' # it must be renewed before it uses the index
+  LATEST_PIP = '26.0'
+  BASE_PYTHON = '/usr/bin/python3.11'
+
+  # The simulated commands. The state is on the disk, as it must survive a kill.
+  class World
+    attr_reader :dir, :plan
+
+    # plan: network (:up, :down or the number of parts until it breaks), kill (the number of
+    # a tick, or [event, n]: the tick n after an event, such as [:install, 1]), observe (see
+    # tick)
+    def initialize(dir, plan)
+      @dir = dir
+      @plan = plan
+      @ticks = 0
+      @budget = plan[:network].is_a?(Integer) ? plan[:network] : nil
+    end
+
+    def path(*names)
+      File.join(dir, *names)
+    end
+
+    def log(event)
+      @event = event[%r{\A\w+}].to_sym
+      @event_tick = @ticks
+      IO.write(path('events'), "#{event}\n", mode: 'a')
+    end
+
+    # Called before each change of the disk: observe the venv as an application, then maybe die
+    def tick
+      return if @observing
+      @observing = true
+      @ticks += 1
+      problem = plan[:observe].call
+      IO.write(path('violation'), "tick #{@ticks}: #{problem}\n", mode: 'a') if problem
+      Process.kill(:KILL, Process.pid) if plan[:kill] && [@ticks, [@event, @ticks - @event_tick.to_i]].include?(plan[:kill])
+      @observing = false
+    end
+
+    def execute(cmd)
+      words = cmd.map(&:to_s)
+      return venv(words.last) if words[1..2] == ['-m', 'venv']
+      return copy(words[2], words[3]) if words.first == 'cp'
+      return ok if words.first == 'sync'
+
+      script = words[3] if words[1..2] == ['-I', '-c']
+      provider = Puppet::Type::Python_venv::ProviderPip
+      return relocate(*words.last(3)) if script == provider::RELOCATE_SCRIPT
+      return verify(words[4], words[5]) if script == provider::VERIFY_SCRIPT
+      return fetch(words[4], words[5]) if script == provider::FETCH_SCRIPT
+
+      pip(File.dirname(words.first, 2), words)
+    end
+
+    def ok(text = '', status = 0)
+      Puppet::Util::Execution::ProcessOutput.new(text, status)
+    end
+
+    def fail(text)
+      ok(text, 1)
+    end
+
+    # --- commands -------------------------------------------------------------------
+    def venv(target)
+      log('venv')
+      FileUtils.mkdir_p(File.join(target, 'bin'))
+      FileUtils.mkdir_p(File.join(target, 'site'))
+      CORE.each do |f|
+        File.write(File.join(target, f), "#{target}\n")
+        File.chmod(0o755, File.join(target, f))
+      end
+      install(target, 'pip', plan[:pip] || BUNDLED_PIP)
+      ok
+    end
+
+    def copy(from, to)
+      log('copy')
+      FileUtils.mkdir_p(to)
+      Dir.glob('**/*', File::FNM_DOTMATCH, base: from).sort.reject { |f| f.end_with?('.') }.each do |f|
+        source = File.join(from, f)
+        target = File.join(to, f)
+        next FileUtils.mkdir_p(target) if File.directory?(source)
+        File.write(target, File.read(source))
+        File.chmod(File.stat(source).mode, target)
+      end
+      ok
+    end
+
+    def relocate(tmp, from, to)
+      CORE.each do |f|
+        file = File.join(tmp, f)
+        text = File.read(file)
+        File.write(file, text.sub(from, to))
+      end
+      ok('{"ok": true}')
+    end
+
+    def verify(_mode, target)
+      packages = PythonVenvModel.packages(target)
+      ok = packages.values.none?(&:nil?)
+      ok(JSON.generate('ok' => ok, 'errors' => ok ? [] : ['damaged'], 'python' => '3.11', 'executable' => BASE_PYTHON,
+                       'distributions' => packages.map { |n, v| "#{n}==#{v}" }.sort, 'files' => packages.size), ok ? 0 : 1)
+    end
+
+    # One package is two files: a stop between them leaves a mix
+    def install(target, name, version)
+      ['a', 'b'].each { |part| File.write(File.join(target, 'site', "#{name}.#{part}"), "#{version}\n") }
+    end
+
+    def pip(target, words)
+      installed = PythonVenvModel.packages(target)
+      return fail('pip is broken') if installed['pip'].nil?
+      return ok("pip #{installed['pip']} from x (python 3.11)") if words.last == '--version'
+
+      force = words.include?('--force-reinstall')
+      wanted = wanted_packages(words)
+      needed = wanted.reject { |name, version| installed[name] == version && !force }
+      offline = words.include?('--no-index')
+      wheel_dir = words[words.index('--find-links') + 1]
+      missing = needed.reject { |name, version| File.exist?(File.join(wheel_dir, wheel(name, version))) }
+
+      if words.include?('--report')
+        return fail('no route to the index') unless network?
+        raise "pip #{installed['pip']} resolves with the index: it downloads whole files" if installed['pip'] < '25.3'
+        log("resolve #{missing.map { |n, _| n }.join(',')}")
+        File.write(words[words.index('--report') + 1], JSON.generate(needed))
+        return ok
+      end
+      return fail('not in wheel_dir') if offline && missing.any?
+      raise "pip uses the network: #{words}" unless offline
+      return ok if words.include?('--dry-run')
+
+      log("install #{needed.map { |n, _| n }.join(',')}") if needed.any?
+      needed.each { |name, version| install(target, name, version) }
+      ok
+    end
+
+    def wanted_packages(words)
+      return { 'pip' => LATEST_PIP } if words.include?('pip') && !words.include?('-r')
+      files = words.each_index.select { |i| words[i] == '-r' }.map { |i| words[i + 1] }
+      PythonVenvModel.parse(files.flat_map { |f| File.readlines(f, chomp: true) })
+    end
+
+    def wheel(name, version)
+      "#{name}-#{version}-py3-none-any.whl"
+    end
+
+    def network?
+      log('network')
+      plan[:network] != :down && @budget != 0
+    end
+
+    def fetch(wheel_dir, report)
+      incoming = File.join(wheel_dir, '.incoming')
+      FileUtils.mkdir_p(incoming)
+      result = { 'ok' => true, 'present' => [], 'downloaded' => [], 'errors' => [] }
+      if report == '--pip'
+        return ok('{"ok": false, "errors": ["pip: no route to the index"]}', 1) unless network?
+        needed = { 'pip' => LATEST_PIP }
+      else
+        needed = JSON.parse(File.read(report))
+      end
+      needed.each do |name, version|
+        file = wheel(name, version)
+        next result['present'] << file if File.exist?(File.join(wheel_dir, file))
+        part = File.join(incoming, "#{file}.part")
+        have = File.exist?(part) ? File.size(part) : 0
+        while have < PARTS && network?
+          @budget -= 1 if @budget
+          File.write(part, 'x', mode: 'a')
+          log("part #{file} #{have}")
+          have += 1
+        end
+        next result['errors'] << "#{file}: gave up" if have < PARTS
+        File.rename(part, File.join(wheel_dir, file))
+        result['downloaded'] << file
+      end
+      result['ok'] = result['errors'].empty?
+      ok(JSON.generate(result), result['ok'] ? 0 : 1)
+    end
+  end
+
+  # Makes the changes of the disk visible to World#tick. Used only in a forked run.
+  module Observed
+    class << self
+      attr_accessor :world
+
+      def install(world)
+        self.world = world
+        hook(File.singleton_class, [:rename, :symlink, :delete, :unlink, :write])
+        hook(Dir.singleton_class, [:mkdir, :rmdir, :unlink])
+      end
+
+      def hook(target, names)
+        target.prepend(Module.new do
+          names.each do |name|
+            define_method(name) do |*args, **options|
+              Observed.world.tick
+              super(*args, **options)
+            end
+          end
+        end)
+      end
+    end
+  end
+
+  module_function
+
+  def parse(lines)
+    lines.map { |l| l.split('==') }.to_h
+  end
+
+  # {name => version}; nil as version when the two files of a package differ
+  def packages(venv)
+    Dir.glob(File.join(venv, 'site', '*.a')).sort.map { |a|
+      versions = [a, a.sub(%r{a\z}, 'b')].map { |f| File.exist?(f) ? File.read(f).strip : '' }
+      [File.basename(a, '.a'), (versions.uniq.size == 1 && !versions.first.empty?) ? versions.first : nil]
+    }.to_h
+  end
+
+  # What an application sees at the path: its packages without pip, or a text with the problem
+  def look(path)
+    return 'nothing at the path' unless File.exist?(path)
+    CORE.each do |f|
+      file = File.join(path, f)
+      return "#{f} is missing" unless File.size?(file)
+      return "#{f} names another venv" unless File.realpath(File.read(file).strip) == File.realpath(path)
+    end
+    found = packages(path)
+    return "mixed package files: #{found}" if found.value?(nil)
+    found.reject { |name, _| name == 'pip' }
+  rescue Errno::ENOENT => e
+    "not usable: #{e.message}"
+  end
+end
+
+describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
+  model = PythonVenvModel
+  provider_class = Puppet::Type.type(:python_venv).provider(:pip)
+
+  # One walk against one directory
+  walker = Class.new do
+    attr_reader :labels
+
+    define_method(:initialize) do |dir, start|
+      @dir = dir
+      @labels = []
+      @declared = { 'app' => '1', 'lib' => '1' }
+      @exchange = start[:exchange]
+      @pip = start[:pip]
+      @active = nil # the packages that the path must have; nil when no working venv is known
+      @blocked = nil # the reason why the next build cannot start as a copy
+      # The path can be missing after a kill, but only without the exchange of names. The next
+      # run then gives the old packages or those of the killed run.
+      @gap = nil
+      build_start(start[:venv])
+    end
+
+    define_method(:path) { |*names| File.join(@dir, *names) }
+    define_method(:venv) { path('app', 'venv') }
+    define_method(:wheel_dir) { path('whls') }
+    define_method(:lines) { |packages| packages.map { |n, v| "#{n}==#{v}\n" }.join }
+    define_method(:events) { File.exist?(path('events')) ? File.readlines(path('events'), chomp: true) : [] }
+
+    define_method(:resource) do
+      File.write(path('requirements.txt'), lines(@declared))
+      Puppet::Type.type(:python_venv).new(path: venv, python_executable: '/usr/bin/python3', atomic: true, incremental: true,
+                                          requirements_files: [path('requirements.txt')], wheel_dir: wheel_dir)
+    end
+
+    # The venv before the first run: none, or a directory from an older module version
+    define_method(:build_start) do |kind|
+      FileUtils.mkdir_p([path('app'), wheel_dir])
+      return if kind == :none
+
+      world = model::World.new(@dir, network: :up, observe: -> {}, pip: @pip)
+      world.venv(venv)
+      @declared.each { |name, version| world.install(venv, name, version) }
+      inputs = provider_class.new(resource).calculate_expected_state
+      state = if kind == :legacy
+                inputs.reject { |k, _| k == 'system_site_packages' }.merge('pip_freeze_hash' => 'x')
+              else
+                { 'format' => 2, 'inputs' => inputs, 'interpreter' => { 'python' => '3.11', 'executable' => model::BASE_PYTHON, 'base_executable' => model::BASE_PYTHON },
+                  'distributions' => (@declared.map { |n, v| "#{n}==#{v}" } + ["pip==#{@pip || model::BUNDLED_PIP}"]).sort }
+              end
+      File.write(File.join(venv, '.requirements_state'), JSON.generate(state))
+      File.delete(path('events'))
+      @active = @declared.dup
+      label("start #{kind}")
+    end
+
+    define_method(:label) { |name| @labels << name }
+
+    # The real provider in a child process, as Puppet uses it. Returns :ok, :failed or :killed.
+    define_method(:puppet_run) do |plan|
+      res = resource
+      allowed = [@active, @declared, @gap]
+      observe = -> do
+        seen = model.look(venv)
+        next if @active.nil? || allowed.include?(seen)
+        next if !@exchange && seen == 'nothing at the path'
+        "the application sees #{seen}, allowed: #{allowed.uniq}"
+      end
+      exchange = @exchange
+      pid = fork do
+        world = model::World.new(@dir, plan.merge(observe: observe, pip: @pip))
+        provider = provider_class.new(res)
+        provider.define_singleton_method(:resolved_base_python) { model::BASE_PYTHON }
+        provider.define_singleton_method(:execute) do |cmd, options = {}|
+          result = world.execute(cmd)
+          raise Puppet::ExecutionFailure, result.to_s if options[:failonfail] && result.exitstatus != 0
+          result
+        end
+        provider.define_singleton_method(:exchange) do |first, second|
+          world.tick
+          exchange ? super(first, second) : false
+        end
+        Puppet::Util::Log.level = :crit
+        model::Observed.install(world)
+        # A venv of 0.1.0 in the walk is based on a file, not on a real python
+        provider.define_singleton_method(:committed_base_python) { |_state| model::BASE_PYTHON }
+        begin
+          if !provider.exists?
+            provider.create
+          elsif !provider.requirements_in_sync?
+            provider.sync_requirements
+          end
+          exit!(0)
+        rescue Puppet::Error
+          exit!(1)
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          IO.write(path('violation'), "unexpected #{e.class}: #{e.message} #{e.backtrace.first(3)}\n", mode: 'a')
+          exit!(2)
+        end
+      end
+      begin
+        _, status = Timeout.timeout(60) { Process.wait2(pid) }
+      rescue Timeout::Error
+        Process.kill(:KILL, pid)
+        Process.wait(pid)
+        raise "TERMINATES: the run did not end, events #{events.last(5)}"
+      end
+      status.signaled? ? :killed : { 0 => :ok, 1 => :failed }.fetch(status.exitstatus, :crashed)
+    end
+
+    # --- steps ----------------------------------------------------------------------
+    define_method(:step) do |name, *args|
+      send(name, *args)
+    end
+
+    define_method(:run) do |network, kill = nil|
+      have = (@declared.map { |n, v| "#{n}-#{v}-py3-none-any.whl" } + ["pip-#{model::LATEST_PIP}-py3-none-any.whl"])
+             .all? { |f| File.exist?(File.join(wheel_dir, f)) }
+      committed = @active == @declared
+      before = events.size
+      result = puppet_run(network: network, kill: kill)
+      new_events = events.drop(before)
+      check('no violation', !File.exist?(path('violation'))) { File.read(path('violation')) }
+
+      seen = model.look(venv)
+      gap = !@exchange && seen == 'nothing at the path' && result == :killed
+      check('WORKS and ALL_OR_NONE after the run', @active.nil? || gap || [@active, @declared, @gap].include?(seen)) { "seen #{seen}, was #{@active}, declared #{@declared}" }
+      parts = events.grep(%r{\Apart })
+      check('ONCE', parts.uniq.size == parts.size) { parts.tally.select { |_, n| n > 1 }.to_s }
+      check('OFFLINE uses no network', !have || new_events.grep(%r{\A(network|part|resolve)}).empty?) { new_events.to_s }
+      check('OFFLINE succeeds', !have || result != :failed) { "failed with all files in wheel_dir, events #{new_events}" }
+      check('REUSE', !new_events.include?('venv') || @active.nil? || @blocked || attempts_used?(new_events)) { "built from scratch, events #{new_events}" }
+      check('one build in a failed download', new_events.count('venv') <= 1 || have) { new_events.to_s }
+
+      label("#{result} #{network.is_a?(Integer) ? 'bad' : network} network")
+      label('gap repaired') if @gap && !gap
+      label('gap') if gap
+      @active = @gap if @gap && seen == @gap
+      @gap = (@gap || @declared.dup if gap)
+      label('upgrade in a copy') if result == :ok && new_events.include?('copy') && !new_events.include?('venv')
+      label('continued in a copy') if result == :ok && new_events.grep(%r{\Ainstall}).any? && (new_events & ['copy', 'venv']).empty?
+      label('build from scratch') if result == :ok && new_events.include?('venv')
+      label('finished without network') if result == :ok && have && !committed
+      label('attempts used') if attempts_used?(new_events)
+      label('switched, then killed') if result == :killed && seen == @declared && !committed
+      if seen == @declared && (result == :ok || !committed)
+        @active = @declared.dup
+        @blocked = nil if result == :ok
+      end
+      finished if result == :ok
+    end
+
+    # A copy in which MAX_INCREMENTAL_ATTEMPTS installs stopped is not used again
+    define_method(:attempts_used?) do |new_events|
+      new_events.include?('venv') && events.take(events.size - new_events.size).reverse.take_while { |e| e != 'copy' }.grep(%r{\Ainstall}).size >= provider_class::MAX_INCREMENTAL_ATTEMPTS
+    end
+
+    define_method(:finished) do
+      check('DONE', model.look(venv) == @declared) { "seen #{model.look(venv)}, declared #{@declared}" }
+      left = Dir.children(path('app')) - ['.venv.builds', 'venv'] + Dir.glob(path('app', '.venv.builds', '*')).reject { |f| File.realpath(f) == File.realpath(venv) }
+      check('no leftovers', left.empty?) { left.to_s }
+      before = events.size
+      check('DONE: the next run succeeds', puppet_run(network: :down) == :ok) { File.exist?(path('violation')) ? File.read(path('violation')) : 'it failed' }
+      check('DONE: the next run does nothing', events.size == before) { events.drop(before).to_s }
+    end
+
+    define_method(:change) do |kind, version|
+      @declared = case kind
+                  when :bump then @declared.merge('app' => version)
+                  when :add then @declared.merge('extra' => version)
+                  else @declared.reject { |n, _| n == 'extra' }
+                  end
+      # Compared with the committed venv, not with the last declared packages
+      @blocked = 'removed' if @active && (@active.keys - @declared.keys).any?
+      @blocked = nil if @blocked == 'removed' && @active && (@active.keys - @declared.keys).empty?
+      label("change #{kind}")
+    end
+
+    define_method(:damage) do
+      target = File.join(venv, 'site', 'app.a')
+      return unless File.exist?(target)
+      File.truncate(target, 0)
+      @active = nil # nothing can work until a run repairs it
+      @blocked = 'damaged'
+      label('damage')
+    end
+
+    define_method(:converge) do
+      run(:up)
+      check('CONVERGES', @active == @declared) do
+        builds = Dir.glob(path('app', '.venv.builds', '*')).map { |f| File.basename(f) }
+        "seen #{model.look(venv)}, declared #{@declared}, last events #{events.last(12)}, builds #{builds}"
+      end
+    end
+
+    define_method(:check) do |property, value, &detail|
+      raise "#{property}: #{detail.call}" unless value
+    end
+  end
+
+  # Choice 0 of each list is the simplest one
+  define_method(:random_walk) do |random|
+    start = { venv: [:none, :format2, :legacy][random.rand(3)], exchange: random.rand(4) != 3, pip: (model::OLD_PIP if random.rand(4) == 3) }
+    versions = ['1', '2', '3']
+    steps = Array.new(random.rand(2..9)) do
+      case random.rand(10)
+      when 0..5
+        [:run, [:up, :down, random.rand(1..9), random.rand(1..9)][random.rand(4)], random.rand(2).zero? ? nil : random.rand(1..90)]
+      when 6..7 then [:change, :bump, versions[random.rand(3)]]
+      when 8 then [:change, [:add, :remove][random.rand(2)], versions[random.rand(3)]]
+      else [:damage]
+      end
+    end
+    [start, steps]
+  end
+
+  # Returns [labels, nil] or [labels, error text]
+  define_method(:walk) do |start, steps|
+    dir = Dir.mktmpdir('python_venv_model')
+    walker_instance = walker.new(dir, start)
+    begin
+      (steps + [[:converge]]).each { |s| walker_instance.step(*s) }
+      [walker_instance.labels, nil]
+    rescue RuntimeError => e
+      [walker_instance.labels, e.message]
+    end
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+
+  # Remove steps while the walk still fails. Bound: each pass removes a step or is the last.
+  def shorten(start, steps)
+    steps.size.times do
+      shorter = steps.each_index.map { |i| steps[0...i] + steps[i + 1..] }.find { |s| walk(start, s).last }
+      return steps unless shorter
+      steps = shorter
+    end
+    steps
+  end
+
+  def expect_walk(start, steps, wanted = [])
+    labels, error = walk(start, steps)
+    if error
+      steps = shorten(start, steps)
+      raise "#{walk(start, steps).last || error}\n  start: #{start}\n  steps: #{steps}"
+    end
+    expect(labels).to include(*wanted) unless wanted.empty?
+    labels
+  end
+
+  # Rare cases, each with the labels that it must reach
+  {
+    'a first install on a bad link, over several runs' =>
+      [{ venv: :none, exchange: true }, [[:run, 3], [:run, 3], [:run, :down], [:run, 9]], ['failed bad network', 'failed down network', 'ok bad network']],
+    'an upgrade that needs many runs to download stays in one copy' =>
+      [{ venv: :format2, exchange: true }, [[:change, :bump, '2']] + ([[:run, 1]] * 14), ['start format2', 'failed bad network', 'continued in a copy']],
+    'an old marker is upgraded in a copy' =>
+      [{ venv: :legacy, exchange: true }, [[:change, :bump, '2'], [:run, :up]], ['start legacy', 'upgrade in a copy']],
+    'an old pip in the venv is upgraded in the copy' =>
+      [{ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :down], [:run, :up]], ['failed down network', 'continued in a copy']],
+    'a removed package needs a build from scratch' =>
+      [{ venv: :format2, exchange: true }, [[:change, :add, '1'], [:run, :up], [:change, :remove, '1'], [:run, :up]], ['build from scratch']],
+    'a damaged venv is repaired without network' =>
+      [{ venv: :none, exchange: true }, [[:run, :up], [:damage], [:run, :down]], ['damage', 'finished without network']],
+  }.each do |name, (start, steps, wanted)|
+    it(name) { expect_walk(start, steps, wanted) }
+  end
+
+  # A kill at each point of an upgrade from a directory, with and without the exchange
+  [[true, []], [false, ['gap', 'gap repaired']]].each do |exchange, wanted|
+    it "an upgrade that is killed at each point, #{exchange ? 'with' : 'without'} the exchange of names" do
+      labels = []
+      (1..400).each do |kill|
+        found = expect_walk({ venv: :format2, exchange: exchange }, [[:change, :bump, '2'], [:run, :up, kill], [:run, :down]])
+        labels |= found
+        break unless found.include?('killed up network')
+      end
+      expect(labels).to include('killed up network', 'ok up network', 'switched, then killed', *wanted)
+    end
+  end
+
+  it 'a pip that a killed upgrade broke in the copy does not block the next runs' do
+    # Tick 2 is between the two files of the package
+    expect_walk({ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :up, [:install, 2]], [:run, :up]],
+                ['killed up network', 'upgrade in a copy'])
+  end
+
+  # Killed while it deletes a copy, and then the requirements of that copy are declared again
+  it 'a copy that was deleted in part is not used again' do
+    labels = (1..30).flat_map do |kill|
+      expect_walk({ venv: :format2, exchange: true },
+                  [[:change, :bump, '2'], [:run, 1], [:change, :bump, '3'], [:run, :down, kill], [:change, :bump, '2'], [:run, :up]])
+    end
+    expect(labels).to include('killed down network', 'upgrade in a copy', 'continued in a copy')
+  end
+
+  it 'installs that are killed again and again end in a build from scratch' do
+    expect_walk({ venv: :none, exchange: true },
+                [[:run, :up], [:change, :bump, '2'], [:run, :up, [:install, 1]], [:run, :down, [:install, 1]], [:run, :down, [:install, 1]], [:run, :down]],
+                ['killed down network', 'attempts used'])
+  end
+
+  it 'random walks' do
+    seed = Integer(ENV.fetch('MODEL_SEED', '1'))
+    count = Integer(ENV.fetch('MODEL_WALKS', '60'))
+    labels = Hash.new(0)
+    count.times do |i|
+      random = Random.new(seed + i)
+      start, steps = random_walk(random)
+      begin
+        expect_walk(start, steps).each { |l| labels[l] += 1 }
+      rescue RuntimeError => e
+        raise "MODEL_SEED=#{seed + i} MODEL_WALKS=1: #{e.message}"
+      end
+    end
+    puts "    #{count} walks from seed #{seed}: #{labels.sort_by { |_, n| -n }.map { |l, n| "#{l} #{n}" }.join(', ')}" if ENV['MODEL_WALKS']
+    next if count < 60
+    expect(labels.keys).to include('start format2', 'start legacy', 'ok up network', 'ok bad network', 'ok down network', 'failed bad network',
+                                   'failed down network', 'killed up network', 'killed bad network', 'upgrade in a copy', 'continued in a copy',
+                                   'build from scratch', 'finished without network', 'change bump', 'change add', 'change remove', 'damage')
+  end
+end

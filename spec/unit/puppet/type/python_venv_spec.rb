@@ -84,6 +84,42 @@ describe Puppet::Type.type(:python_venv) do
       end
     end
 
+    context 'wheel_dir parameter' do
+      it 'has no default' do
+        expect(type.new(path: '/opt/venv')[:wheel_dir]).to be_nil
+      end
+
+      it 'accepts an absolute path' do
+        expect(type.new(path: '/opt/venv', wheel_dir: '/opt/whls')[:wheel_dir]).to eq('/opt/whls')
+      end
+
+      ['whls', '', 1].each do |value|
+        it "rejects #{value.inspect}" do
+          expect { type.new(path: '/opt/venv', wheel_dir: value) }.to raise_error(Puppet::ResourceError, %r{absolute path})
+        end
+      end
+    end
+
+    context 'incremental parameter' do
+      it 'defaults to false' do
+        expect(type.new(path: '/opt/venv')[:incremental]).to be false
+      end
+
+      [true, 'true', :true].each do |value|
+        it "accepts #{value.inspect} with atomic => true" do
+          expect(type.new(path: '/opt/venv', atomic: true, incremental: value)[:incremental]).to be true
+        end
+      end
+
+      it 'needs atomic => true' do
+        expect { type.new(path: '/opt/venv', incremental: true) }.to raise_error(Puppet::Error, %r{needs atomic => true})
+      end
+
+      it 'rejects other values' do
+        expect { type.new(path: '/opt/venv', atomic: true, incremental: 'yes') }.to raise_error(Puppet::ResourceError)
+      end
+    end
+
     context 'combined parameter' do
       it 'defaults to true' do
         expect(type.new(path: '/opt/venv')[:combined]).to be true

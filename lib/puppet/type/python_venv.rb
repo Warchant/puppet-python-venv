@@ -130,6 +130,8 @@ Puppet::Type.newtype(:python_venv) do
       * `hash`: recompute the sha256 of every file. Catches any content change, but reads
         the whole venv on every run.
       * `none`: only compare the declared inputs with the committed state.
+      An egg-info package (from `setup.py install`) has no hashes. For it, `size` and `hash`
+      both check that its files exist and have the size that they had at the commit.
       Any failed check builds a new venv and switches to it.
     DESC
 
@@ -148,6 +150,67 @@ Puppet::Type.newtype(:python_venv) do
         the new one, never a partial one, and a failed rebuild keeps the old venv. Needs
         disk space for two venvs during a rebuild.
       Changing it takes effect at the next rebuild.
+    DESC
+
+    newvalues(:true, :false, true, false)
+    defaultto :false
+
+    munge do |value|
+      case value
+      when :true, 'true', true then true
+      else false
+      end
+    end
+  end
+
+  newparam(:wheel_dir) do
+    desc <<-DESC
+      A directory for package files (wheels and source archives). When it is set,
+      packages are installed only from this directory (`--no-index --find-links`), and
+      the provider fills it before each install:
+      * If pip can resolve all requirements from the directory, no network is used.
+      * Otherwise pip resolves the requirements with the index options in `pip_args`.
+        Each file that is missing is downloaded to `<wheel_dir>/.incoming/`, checked
+        against its sha256 from the index (without one: the archive checksums), and
+        then renamed into the directory. The directory never has a partial file.
+      * A download that stops continues with an HTTP Range request, in the same run and
+        at the next Puppet run. Complete files are never downloaded again. A file that
+        has a hash is taken from the HTTP cache of pip if it is there.
+      * A pip before 25.3 downloads whole files to resolve. It is renewed first, in the
+        same way: the pip wheel is stored in the directory too.
+      Several `python_venv` resources can share one directory. Files are never deleted.
+      The download uses the login of the index from the same places as pip: the URLs in
+      `pip_args` and in the pip configuration, and `.netrc`.
+      For a source archive, a wheel is built once and stored in the directory. This is not
+      possible when a requirements file has hashes: then the directory must have the build
+      requirements (for example `setuptools`). Needs pip 22.2 or newer in the venv.
+    DESC
+
+    validate do |value|
+      unless value.is_a?(String) && Puppet::Util.absolute_path?(value)
+        raise ArgumentError, "wheel_dir must be an absolute path, got: #{value.inspect}"
+      end
+    end
+  end
+
+  newparam(:incremental) do
+    desc <<-DESC
+      How a new build starts when requirements change. Needs `atomic => true`.
+      * `false` (default): every build starts from an empty venv.
+      * `true`: when requirements were only added or changed, the new build starts as a
+        copy of the active venv, and pip installs only the difference. The active venv
+        is not modified; the switch is the same as with `atomic => true`. If pip fails
+        (for example on a network error), the copy is kept, and the next Puppet run
+        continues in it. A failed `pip install` installs nothing, so the downloads that
+        are complete come from the pip cache: do not use `--no-cache-dir`. After 3
+        installs that did not finish, the copy is deleted and the venv is built from
+        scratch. With `wheel_dir`, a failed download is not such an install. A kept copy
+        uses the disk space of a second venv.
+      A build from scratch is also used when a requirement was removed, when a
+      requirements file has `-r`, `-c`, `-e`, a URL or a path, when the interpreter or
+      `system_site_packages` changed, and when the active venv fails verification.
+      A package that is only a dependency of a changed package stays installed, even if
+      the new version does not need it. A requirement without a version is not upgraded.
     DESC
 
     newvalues(:true, :false, true, false)
@@ -210,6 +273,10 @@ Puppet::Type.newtype(:python_venv) do
 
   # Validation
   validate do
+    if self[:incremental] && !self[:atomic]
+      raise ArgumentError, 'incremental => true needs atomic => true'
+    end
+
     if self[:requirements].empty? && self[:requirements_files].empty? && self[:ensure] == :present
       debug('No requirements specified - venv will be created but no packages installed')
     end

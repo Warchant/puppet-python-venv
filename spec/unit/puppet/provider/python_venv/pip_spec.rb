@@ -180,6 +180,23 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(provider.requirements_in_sync?).to be false
     end
 
+    context 'with an egg-info package' do
+      let(:verifier_ok) { super().merge('legacy' => ['old==1.0'], 'unhashed' => { 'lib/old.py' => 10 }) }
+
+      it 'is true when its files have the committed sizes' do
+        write_committed_state('unhashed' => { 'lib/old.py' => 10 })
+        allow(provider).to receive(:run_verifier).and_return(verifier_ok)
+        expect(provider.requirements_in_sync?).to be true
+      end
+
+      it 'is false when a file has another size' do
+        write_committed_state('unhashed' => { 'lib/old.py' => 11 })
+        allow(provider).to receive(:run_verifier).and_return(verifier_ok)
+        expect(provider.requirements_in_sync?).to be false
+        expect(provider.out_of_sync_reason).to match(%r{egg-info})
+      end
+    end
+
     it 'is false when the venv interpreter differs from the committed one' do
       write_committed_state
       allow(provider).to receive(:run_verifier).and_return(verifier_ok.merge('python' => '3.12'))
@@ -217,8 +234,13 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(provider.out_of_sync_reason).to eq(described_class::LEGACY_STATE)
       end
 
-      it 'reports a rebuild when the requirements differ' do
-        write_legacy_state('individual_requirements_list' => ['other==1.0'])
+      it 'reports changed requirements when they differ' do
+        write_legacy_state('individual_requirements' => 'x', 'individual_requirements_list' => ['other==1.0'])
+        expect(provider.out_of_sync_reason).to eq(described_class::REQUIREMENTS_CHANGED)
+      end
+
+      it 'reports an unknown format for a marker that is not from 0.1.0' do
+        File.write(state_file, JSON.generate('format' => 99))
         expect(provider.out_of_sync_reason).to match(%r{unknown format})
       end
     end
@@ -373,6 +395,101 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(File.symlink?(venv)).to be true
       expect(File.exist?(File.join(venv, 'stale'))).to be false
       expect(build_dirs.size).to eq(1)
+    end
+
+    it 'replaces a venv directory in one step, so the path always exists' do
+      make_venv(venv)
+      write_committed_state('inputs' => { 'old' => true })
+      missing = []
+      allow(File).to receive(:rename).and_wrap_original do |m, from, to|
+        m.call(from, to)
+        missing << [from, to] unless File.exist?(venv)
+      end
+      provider.create
+      expect(missing).to be_empty
+      expect(File.symlink?(venv)).to be true
+      expect(build_dirs.size).to eq(1)
+      expect(Dir.children(tmpdir).grep(%r{link})).to be_empty
+    end
+
+    # Killed between the switch and the end of the resource: the services were not notified
+    it 'reports a change for the old venv that a stopped run left, and removes only that' do
+      provider.create
+      active = build_dirs.first
+      make_venv(File.join(builds, 'old'))
+      make_venv(File.join(tmpdir, '.venv.link.1'))
+      commands.clear
+      next_run = described_class.new(resource)
+      allow(next_run).to receive(:resolved_base_python).and_return(base_python)
+      allow(next_run).to receive(:run_verifier).and_return(verifier_ok)
+      expect(next_run.requirements_in_sync?).to be false
+      next_run.sync_requirements
+      expect(next_run.requirements_in_sync?).to be true
+      expect(build_dirs).to eq([active])
+      expect(Dir.children(tmpdir).grep(%r{link})).to be_empty
+      expect(commands).to be_empty
+    end
+
+    it 'removes the old venv directory that a run left after the exchange' do
+      make_venv(File.join(tmpdir, '.venv.link.1'))
+      provider.create
+      expect(Dir.children(tmpdir).grep(%r{link})).to be_empty
+    end
+
+    # This system cannot exchange two names, and Puppet stopped (power loss, kill) between
+    # the rename of the old venv directory and the rename of the new symlink: both venvs
+    # are complete, but none is at the path
+    context 'when a run stopped in the middle of the first switch' do
+      let(:next_run) { described_class.new(resource) }
+
+      before(:each) do
+        allow(provider).to receive(:exchange).and_return(false)
+        make_venv(venv)
+        File.write(File.join(venv, 'old'), 'x')
+        write_committed_state('inputs' => { 'old' => true })
+        stopped = false
+        allow(File).to receive(:rename).and_wrap_original do |m, from, to|
+          if to == venv && !stopped
+            stopped = true
+            raise Interrupt
+          end
+          m.call(from, to)
+        end
+        expect { provider.create }.to raise_error(Interrupt)
+        File.symlink('.venv.builds/x', File.join(tmpdir, '.venv.link.1')) # a killed process leaves it
+        expect(File.exist?(venv)).to be false
+        commands.clear
+
+        allow(next_run).to receive(:resolved_base_python).and_return(base_python)
+        allow(next_run).to receive(:run_verifier) { verifier_ok }
+        allow(next_run).to receive(:execute) do |cmd, _opts|
+          commands << cmd
+          raise Puppet::ExecutionFailure, 'no network'
+        end
+      end
+
+      it 'finishes the switch at the next run without any command' do
+        next_run.create
+        expect(commands).to be_empty
+        expect(File.symlink?(venv)).to be true
+        expect(File.exist?(File.join(venv, 'old'))).to be false
+        expect(build_dirs.size).to eq(1)
+        expect(File.readlink(venv)).to end_with(build_dirs.first)
+        expect(Dir.children(tmpdir).grep(%r{link})).to be_empty
+      end
+
+      it 'keeps a working venv when the requirements changed again and the new build fails' do
+        File.write(req_file, "six==1.17.0\n")
+        expect { next_run.create }.to raise_error(Puppet::Error)
+        expect(File.exist?(File.join(venv, 'pyvenv.cfg'))).to be true
+      end
+
+      it 'moves the old venv back when the new one is not committed' do
+        File.delete(File.join(builds, build_dirs.reject { |d| d.start_with?('retired-') }.first, '.requirements_state'))
+        expect { next_run.create }.to raise_error(Puppet::Error) # it is out of sync, and the build fails
+        expect(File.symlink?(venv)).to be false
+        expect(File.exist?(File.join(venv, 'old'))).to be true
+      end
     end
 
     it 'replaces a dangling symlink' do
@@ -606,6 +723,14 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(provider).to receive(:run_verifier).with('hash').and_return(verifier_ok)
         provider.sync_requirements
         expect(JSON.parse(File.read(state_file))['format']).to eq(2)
+      end
+
+      it 'adopts a venv with an egg-info package, commits the file sizes and warns' do
+        expect(provider).not_to receive(:rebuild)
+        allow(provider).to receive(:run_verifier).and_return(verifier_ok.merge('legacy' => ['old==1.0'], 'unhashed' => { 'lib/old.py' => 10 }))
+        expect(Puppet).to receive(:warning).with(%r{no hashes for old==1\.0})
+        provider.sync_requirements
+        expect(JSON.parse(File.read(state_file))['unhashed']).to eq('lib/old.py' => 10)
       end
 
       it 'rebuilds the venv when it fails verification' do
