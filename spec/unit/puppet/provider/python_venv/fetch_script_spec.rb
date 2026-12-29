@@ -327,6 +327,69 @@ server.serve_forever()
     expect(calls.drop(3).map { |c| c.take(2) }).to eq([['fsync', wheel_dir]])
   end
 
+  it 'keeps the part file when a page of a proxy comes in place of the file' do
+    control('cut' => { name => [100_000, 10, 10, 10] })
+    fetch(entry(url, hash: sha256))
+    File.write(File.join(served, 'page.html'), '<html>Log in to this network</html>')
+    control('redirect' => { name => url('page.html') }, 'no_range' => true)
+    expect(fetch(entry(url, hash: sha256))['errors'].first).to match(%r{100030 bytes are kept})
+    control({})
+    expect(fetch(entry(url, hash: sha256))).to include('ok' => true)
+    expect(requests).to eq([[name, 'bytes=100030-']])
+  end
+
+  it 'refuses a hash that is a path' do
+    expect(fetch(entry(url, hash: '../../x'))['errors'].first).to match(%r{not a hash})
+    expect(requests).to be_empty
+  end
+
+  # The write that comes after 100 kB fails, as on a full disk
+  full_disk = <<~PYTHON
+    import errno, os
+    _fsync = os.fsync
+    def fsync(fd):
+        _fsync(fd)
+        if os.fstat(fd).st_size >= 100000:
+            raise OSError(errno.ENOSPC, 'No space left on device')
+    os.fsync = fsync
+  PYTHON
+
+  it 'stops on a full disk, deletes the part file, and does not start the next file' do
+    make_wheel(File.join(served, 'other-1.0-py3-none-any.whl'))
+    result = fetch(entry(url, hash: sha256), entry(url('other-1.0-py3-none-any.whl')), shim: full_disk)
+    expect(result).to include('ok' => false, 'exitstatus' => 1)
+    expect(result['errors']).to match([%r{\A#{name}: .*No space left on device; the part file is deleted\z}])
+    expect(part_files).to be_empty
+    expect(requests).to eq([[name, nil]])
+  end
+
+  it 'deletes a file that only a killed run can have left' do
+    FileUtils.mkdir_p(incoming)
+    File.write(File.join(incoming, 'x.new'), 'x')
+    fetch(entry(url, hash: sha256))
+    expect(part_files).to be_empty
+  end
+
+  # Random answers of a server, random files on the disk, random index pages and reports: see
+  # spec/support/fetch_fuzz.py. MODEL_WALKS and MODEL_SEED as in model_spec.rb.
+  it 'fuzz: stores only correct files, only in wheel_dir, and loses no correct byte' do
+    File.write(File.join(tmpdir, 'script.py'), script)
+    seed = ENV.fetch('MODEL_SEED', '1').to_i
+    count = ENV.fetch('MODEL_WALKS', '60').to_i * 4
+    fuzz = File.expand_path('../../../../support/fetch_fuzz.py', __dir__)
+    runs = Array.new(3) do |n|
+      Thread.new { Open3.capture2e(python3, '-I', fuzz, File.join(tmpdir, 'script.py'), (seed + (n * count)).to_s, count.to_s).first }
+    end
+    results = runs.map { |t| JSON.parse(t.value) }
+    expect(results.flat_map { |r| r['violations'] }).to eq([])
+
+    labels = results.map { |r| r['labels'] }.reduce { |a, b| a.merge(b) { |_, x, y| x + y } }
+    puts "    #{labels.sort_by { |_, n| -n }.map { |l| l.join(' ') }.join(', ')}"
+    expect(labels.keys).to include('downloaded', 'present', 'failed', 'fatal gave', 'fatal HTTP', 'page with pip', 'page fatal', 'report',
+                                   *['good', 'no_range', 'cut', 'cut_chunked', 'reset', 'hang', 'short_range', '503', 'close', 'garbage', 'wrong_range',
+                                     'bad_length', 'empty', 'html', 'redirect'].map { |a| "answer #{a}" })
+  end
+
   describe 'HTTPS' do
     let(:pem) { File.join(tmpdir, 'server.pem') }
     let(:tls_server) { Open3.popen2(python3, '-c', server_script, served, pem) }
@@ -892,7 +955,13 @@ server.serve_forever()
     it 'reads the index page again when the connection cut it' do
       index_page({ '26.0' => '' })
       control('cut' => { 'simple/pip/' => [20] })
-      expect(find_pip).to include('ok' => true)
+      expect(find_pip).to include('ok' => true, 'downloaded' => [pip_file('26.0')])
+    end
+
+    # Which markup python refuses is not the same in each version
+    it 'keeps the links before markup that python refuses' do
+      refuse = "setattr(HTMLParser, 'parse_html_declaration', lambda self, i: (_ for _ in ()).throw(AssertionError('x')))"
+      expect(python_value("#{refuse} or Links('<a href=\"1\">x</a><!x>').found")).to eq([{ 'href' => '1' }])
     end
 
     it 'sends the login of the index' do

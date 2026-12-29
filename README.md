@@ -49,6 +49,7 @@ Where the new venv is built depends on `atomic`:
 |---|---|---|
 | Rebuild | build in `.<name>.builds/<id>/` next to it, then switch the venv path (a symlink) with one `rename` and fsync the parent | delete the venv (marker first), build at the venv path |
 | Disk space | two venvs during a rebuild | one venv |
+| Not enough disk space | fails before the build writes anything, or deletes the unfinished build (see [Disk space](#disk-space)) | no venv until a later run succeeds |
 | During a rebuild | old venv in use | venv unavailable |
 | Failed rebuild / power loss | old venv stays active; the next run continues in the copy (see [Incremental upgrade](#incremental-upgrade-incremental--true)) or deletes the unfinished build | no venv until a later run succeeds |
 | Power loss during the switch | the old venv or the new one, never none: a symlink is replaced with one `rename`; a directory (the first switch) and the symlink exchange their names with one system call | - |
@@ -60,6 +61,19 @@ fails, from Python (glibc 2.28 or newer). Without the exchange, the provider wri
 uses two renames. If the second one fails, the old venv gets its path back. If the run is killed or
 the power goes off between the two, the path is missing until the next run, which finishes the
 switch without network.
+
+#### Disk space
+
+With `atomic => true`, an update needs space for a second venv until it is complete:
+
+- If the free space is less than the size of the active venv and 10 % more, the run fails before
+  it writes anything. The old venv stays active. There is no such check for the first install,
+  when a kept copy continues, and when a requirement was removed or `system_site_packages`
+  changed: the new venv can then be much smaller. Without a usable answer from `df`, there is no
+  check too.
+- If the disk becomes full during an update, the run fails, the old venv stays active, and the
+  unfinished build is deleted. The provider does not start a second build in that run. The
+  complete files in `wheel_dir` stay, and the part file is deleted.
 
 Use `atomic => false` only where the disk has no room for a second copy, and the venv can be
 unavailable. Changing `atomic` takes effect at the next rebuild, which converts the layout
@@ -106,7 +120,8 @@ flowchart TD
 - **Offline first.** If pip can resolve all requirements from `wheel_dir`, the index is not
   used and the run needs no network.
 - **Shared.** Several `python_venv` resources can use one directory. The provider never
-  deletes a package file. Part files that are older than 7 days are deleted.
+  deletes a package file. Part files that are older than 7 days are deleted, and the part file
+  of a download that fills the disk is deleted at once.
 
 Resolution with the index is the one step that does not continue: it starts again at the
 next run. It moves little data. pip reads a small metadata file (PEP 658, for example
@@ -168,7 +183,8 @@ flowchart TD
 - **Failed install.** If pip fails (network error, index not available), the resource fails
   and the old venv stays active. The copy stays in `.<name>.builds/incremental-<id>/`, and
   the next Puppet run continues in it without a new copy. After 3 installs that did not
-  finish, the copy is deleted, and the venv is built from scratch. With `wheel_dir`, a failed
+  finish, the copy is deleted, and the venv is built from scratch. On a full disk, the copy is
+  deleted at once. With `wheel_dir`, a failed
   download is not such an install: on a bad link it can need many runs. A kept copy uses the
   disk space of a second venv.
 - **Old venvs.** The copy can start from a venv directory of `atomic => false` or of an older

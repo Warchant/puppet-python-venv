@@ -32,6 +32,9 @@ All notable changes to this project will be documented in this file.
   installs that did not finish, and in every case where a copy is not safe (a removed
   requirement, a changed interpreter, a failed verification), the venv is built from
   scratch next to the active one.
+- With `atomic => true`, an update does not start when the free space is less than the size of
+  the active venv and 10 % more. The run fails before it writes anything, and the old venv
+  stays. There is no check when a requirement was removed, as the new venv can be smaller.
 
 **Bugfixes**
 
@@ -50,11 +53,18 @@ All notable changes to this project will be documented in this file.
   now removes the old venv and reports a change.
 - A build that was deleted only in part (Puppet was killed) could be used again.
 - A login in the URL of a changed requirement is not written to the log any more.
+- On a full disk, the provider built the venv a second time. Now the run fails with the reason,
+  and the unfinished build is deleted, so the device has its space back.
+- A requirements file with a byte order mark, with line ends that only python knows, or with
+  text that is not UTF-8 is now read as pip reads it.
 
 **Tests**
 
 - Model-based tests run random sequences of runs, network failures, kills and changes of
-  the requirements, and compare the disk with a model after each step.
+  the requirements, and compare the disk with a model after each step. In some runs, the disk
+  becomes full.
+- Fuzz tests: the download gets random answers from a server, and the reader of requirements
+  files gets random files. `spec/e2e/full_disk.sh` runs real puppet and pip on a small disk.
 
 ## Release 0.1.3
 

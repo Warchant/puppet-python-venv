@@ -8,7 +8,8 @@ require 'timeout'
 # Model-based test of atomic => true, incremental => true with wheel_dir.
 #
 # A walk is a random sequence of steps: a Puppet run (with a good, bad or no network, and
-# sometimes a SIGKILL at a random point), a change of the requirements, damage to a file.
+# sometimes a SIGKILL at a random point, or a disk that becomes full at a random point), a
+# change of the requirements, damage to a file.
 # Each run is the real provider in a forked process, on a real directory. Only the
 # commands (python, pip, cp, sync) are simulated. After each step the disk is compared
 # with a small model of these requirements:
@@ -20,6 +21,9 @@ require 'timeout'
 #   OFFLINE     when wheel_dir has all files, a run succeeds and uses no network
 #   REUSE       a build from scratch occurs only when a copy is not possible
 #   CONVERGES   one good run repairs everything
+#   SPACE       a run that fails on a full disk gives back the space that it used, and does not
+#               start a second build, which would download again and fill the disk again. A run
+#               that would need a second venv does not start when there is no space for it
 #   TERMINATES  each run ends
 #
 # MODEL_WALKS=<n> and MODEL_SEED=<n> make a long run. A failure prints the shortest walk.
@@ -36,12 +40,14 @@ module PythonVenvModel
     attr_reader :dir, :plan
 
     # plan: network (:up, :down or the number of parts until it breaks), kill (the number of
-    # a tick, or [event, n]: the tick n after an event, such as [:install, 1]), observe (see
+    # a tick, or [event, n]: the tick n after an event, such as [:install, 1]), space (how many
+    # blocks the run can use before the disk is full), df (false: df does not work), observe (see
     # tick)
     def initialize(dir, plan)
       @dir = dir
       @plan = plan
       @ticks = 0
+      @capacity = PythonVenvModel.used(dir) + plan[:space] if plan[:space]
       @budget = plan[:network].is_a?(Integer) ? plan[:network] : nil
     end
 
@@ -66,11 +72,25 @@ module PythonVenvModel
       @observing = false
     end
 
+    # Called before a write that needs a new block
+    def need_space
+      return if @capacity.nil? || PythonVenvModel.used(dir) < @capacity
+      log("full #{@event}") unless @event == :full
+      raise Errno::ENOSPC
+    end
+
+    # A command writes a part of its files, and then fails with the text of the C library
     def execute(cmd)
-      words = cmd.map(&:to_s)
+      simulate(cmd.map(&:to_s))
+    rescue Errno::ENOSPC
+      fail('OSError: [Errno 28] No space left on device')
+    end
+
+    def simulate(words)
       return venv(words.last) if words[1..2] == ['-m', 'venv']
       return copy(words[2], words[3]) if words.first == 'cp'
       return ok if words.first == 'sync'
+      return df if words.first == 'df'
 
       script = words[3] if words[1..2] == ['-I', '-c']
       provider = Puppet::Type::Python_venv::ProviderPip
@@ -90,6 +110,13 @@ module PythonVenvModel
     end
 
     # --- commands -------------------------------------------------------------------
+    def df
+      return fail('df: not found') unless plan.fetch(:df, true)
+      free = @capacity ? [@capacity - PythonVenvModel.used(dir), 0].max : 1_000_000
+      log("df #{free}") if @capacity
+      ok("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 9999999 1 #{free * 4} 1% /\n")
+    end
+
     def venv(target)
       log('venv')
       FileUtils.mkdir_p(File.join(target, 'bin'))
@@ -98,8 +125,12 @@ module PythonVenvModel
         File.write(File.join(target, f), "#{target}\n")
         File.chmod(0o755, File.join(target, f))
       end
-      install(target, 'pip', plan[:pip] || BUNDLED_PIP)
-      ok
+      begin
+        install(target, 'pip', plan[:pip] || BUNDLED_PIP)
+        ok
+      rescue Errno::ENOSPC # python does not show the output of ensurepip
+        fail("Error: Command '['#{target}/bin/python3', '-m', 'ensurepip']' returned non-zero exit status 1.")
+      end
     end
 
     def copy(from, to)
@@ -194,11 +225,18 @@ module PythonVenvModel
         next result['present'] << file if File.exist?(File.join(wheel_dir, file))
         part = File.join(incoming, "#{file}.part")
         have = File.exist?(part) ? File.size(part) : 0
-        while have < PARTS && network?
-          @budget -= 1 if @budget
-          File.write(part, 'x', mode: 'a')
-          log("part #{file} #{have}")
-          have += 1
+        begin
+          while have < PARTS && network?
+            @budget -= 1 if @budget
+            File.write(part, 'x', mode: 'a')
+            log("part #{file} #{have}")
+            have += 1
+          end
+        rescue Errno::ENOSPC
+          FileUtils.rm_f(part)
+          log("dropped #{file}")
+          result['errors'] << "#{file}: [Errno 28] No space left on device"
+          break
         end
         next result['errors'] << "#{file}: gave up" if have < PARTS
         File.rename(part, File.join(wheel_dir, file))
@@ -216,15 +254,18 @@ module PythonVenvModel
 
       def install(world)
         self.world = world
-        hook(File.singleton_class, [:rename, :symlink, :delete, :unlink, :write])
-        hook(Dir.singleton_class, [:mkdir, :rmdir, :unlink])
+        hook(File.singleton_class, [:rename, :delete, :unlink])
+        hook(File.singleton_class, [:symlink, :write, :binwrite], grows: true)
+        hook(Dir.singleton_class, [:rmdir, :unlink])
+        hook(Dir.singleton_class, [:mkdir], grows: true)
       end
 
-      def hook(target, names)
+      def hook(target, names, grows: false)
         target.prepend(Module.new do
           names.each do |name|
             define_method(name) do |*args, **options|
               Observed.world.tick
+              Observed.world.need_space if grows
               super(*args, **options)
             end
           end
@@ -237,6 +278,24 @@ module PythonVenvModel
 
   def parse(lines)
     lines.map { |l| l.split('==') }.to_h
+  end
+
+  # The blocks of one directory
+  def blocks(dir)
+    Dir.glob('**/*', File::FNM_DOTMATCH, base: File.join(dir, '')).count { |f| !f.end_with?('/.') }
+  end
+
+  # Blocks on the disk: one for each file, directory and symlink, and one for each downloaded part
+  def used(dir)
+    names = Dir.glob('**/*', File::FNM_DOTMATCH, base: dir).reject { |f| f.end_with?('/.') || !f.include?('/') }
+    names.size + names.grep(%r{\Awhls/.*\.(part|whl)\z}).sum { |f| File.size(File.join(dir, f)) }
+  end
+
+  # The same without what each run can leave: the complete files in wheel_dir, for the next
+  # run, and two empty directories
+  def used_without_wheels(dir)
+    used(dir) - (Dir.glob(File.join(dir, 'whls', '*.whl')).size * (PARTS + 1)) -
+      ['app/.venv.builds', 'whls/.incoming'].count { |f| File.directory?(File.join(dir, f)) }
   end
 
   # {name => version}; nil as version when the two files of a package differ
@@ -348,6 +407,8 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
         model::Observed.install(world)
         # A venv of 0.1.0 in the walk is based on a file, not on a real python
         provider.define_singleton_method(:committed_base_python) { |_state| model::BASE_PYTHON }
+        # The size of a directory entry is not the same on each filesystem
+        provider.define_singleton_method(:disk_usage) { |d| model.blocks(d) * 4096 }
         begin
           if !provider.exists?
             provider.create
@@ -355,7 +416,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
             provider.sync_requirements
           end
           exit!(0)
-        rescue Puppet::Error
+        rescue Puppet::Error, Errno::ENOSPC # Puppet reports both as a failed resource
           exit!(1)
         rescue Exception => e # rubocop:disable Lint/RescueException
           IO.write(path('violation'), "unexpected #{e.class}: #{e.message} #{e.backtrace.first(3)}\n", mode: 'a')
@@ -377,24 +438,44 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       send(name, *args)
     end
 
-    define_method(:run) do |network, kill = nil|
+    define_method(:run) do |network, kill = nil, space = nil, df = true|
       have = (@declared.map { |n, v| "#{n}-#{v}-py3-none-any.whl" } + ["pip-#{model::LATEST_PIP}-py3-none-any.whl"])
              .all? { |f| File.exist?(File.join(wheel_dir, f)) }
       committed = @active == @declared
       before = events.size
-      result = puppet_run(network: network, kill: kill)
+      used = model.used_without_wheels(@dir)
+      size = model.blocks(venv)
+      result = puppet_run(network: network, kill: kill, space: space, df: df)
       new_events = events.drop(before)
+      full = new_events.grep(%r{\Afull }).first
+      free = new_events.map { |e| e[%r{\Adf (\d+)}, 1] }.compact.first&.to_i
+      refused = result == :failed && new_events.last.to_s.start_with?('df ')
       check('no violation', !File.exist?(path('violation'))) { File.read(path('violation')) }
 
       seen = model.look(venv)
       gap = !@exchange && seen == 'nothing at the path' && result == :killed
       check('WORKS and ALL_OR_NONE after the run', @active.nil? || gap || [@active, @declared, @gap].include?(seen)) { "seen #{seen}, was #{@active}, declared #{@declared}" }
-      parts = events.grep(%r{\Apart })
+      parts = events.each_with_object([]) do |e, list|
+        list << e if e.start_with?('part ')
+        list.reject! { |p| p.start_with?(e.sub('dropped', 'part')) } if e.start_with?('dropped ')
+      end
       check('ONCE', parts.uniq.size == parts.size) { parts.tally.select { |_, n| n > 1 }.to_s }
       check('OFFLINE uses no network', !have || new_events.grep(%r{\A(network|part|resolve)}).empty?) { new_events.to_s }
-      check('OFFLINE succeeds', !have || result != :failed) { "failed with all files in wheel_dir, events #{new_events}" }
+      check('OFFLINE succeeds', !have || full || refused || result != :failed) { "failed with all files in wheel_dir, events #{new_events}" }
       check('REUSE', !new_events.include?('venv') || @active.nil? || @blocked || attempts_used?(new_events)) { "built from scratch, events #{new_events}" }
       check('one build in a failed download', new_events.count('venv') <= 1 || have) { new_events.to_s }
+      check('SPACE: a second venv only with space for it', free.nil? || refused == (free < size * 1.1)) { "#{free} blocks free, the venv has #{size}, events #{new_events}" }
+      if refused
+        check('SPACE: a refused run writes nothing', new_events.size == 1 && model.used_without_wheels(@dir) <= used) { new_events.to_s }
+        label('refused')
+      end
+      if full
+        check('SPACE: no build after the disk was full', new_events.drop(new_events.index(full)).none?('venv')) { new_events.to_s }
+        now = model.used_without_wheels(@dir)
+        check('SPACE: the space is given back', result != :failed || now <= used) { "used #{used} blocks before the run, #{now} after it, events #{new_events}" }
+        label("#{result} #{full}")
+        label("#{result} full disk")
+      end
 
       label("#{result} #{network.is_a?(Integer) ? 'bad' : network} network")
       label('gap repaired') if @gap && !gap
@@ -469,7 +550,8 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     steps = Array.new(random.rand(2..9)) do
       case random.rand(10)
       when 0..5
-        [:run, [:up, :down, random.rand(1..9), random.rand(1..9)][random.rand(4)], random.rand(2).zero? ? nil : random.rand(1..90)]
+        [:run, [:up, :down, random.rand(1..9), random.rand(1..9)][random.rand(4)], [nil, nil, random.rand(1..90)][random.rand(3)],
+         [nil, nil, random.rand(0..50)][random.rand(3)], random.rand(2).zero?]
       when 6..7 then [:change, :bump, versions[random.rand(3)]]
       when 8 then [:change, [:add, :remove][random.rand(2)], versions[random.rand(3)]]
       else [:damage]
@@ -543,6 +625,22 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     end
   end
 
+  # The same for a disk that becomes full. Then there is space again, but no network. Without
+  # df, the run does not know that the space is too small.
+  {
+    'an upgrade in a copy' => [{ venv: :format2, exchange: true }, [[:change, :bump, '2']], ['refused', 'failed full copy', 'failed full install', 'failed full network']],
+    'a first install' => [{ venv: :none, exchange: true }, [], ['failed full venv', 'failed full install', 'failed full network']],
+    'a build from scratch' => [{ venv: :none, exchange: false }, [[:change, :add, '1'], [:run, :up], [:change, :remove, '1']], ['failed full venv', 'failed full install']],
+  }.each do |name, (start, steps, wanted)|
+    it "#{name} on a disk that is full at each point" do
+      labels = [true, false].flat_map do |df|
+        walks = 200.times.lazy.map { |space| expect_walk(start, steps + [[:run, :up, nil, space, df], [:run, :up], [:run, :down]]) }
+        walks.take_while { |found| found.grep(%r{full|refused}).any? }.to_a.flatten
+      end
+      expect(labels).to include(*wanted)
+    end
+  end
+
   it 'a pip that a killed upgrade broke in the copy does not block the next runs' do
     # Tick 2 is between the two files of the package
     expect_walk({ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :up, [:install, 2]], [:run, :up]],
@@ -581,6 +679,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     next if count < 60
     expect(labels.keys).to include('start format2', 'start legacy', 'ok up network', 'ok bad network', 'ok down network', 'failed bad network',
                                    'failed down network', 'killed up network', 'killed bad network', 'upgrade in a copy', 'continued in a copy',
-                                   'build from scratch', 'finished without network', 'change bump', 'change add', 'change remove', 'damage')
+                                   'build from scratch', 'finished without network', 'change bump', 'change add', 'change remove', 'damage',
+                                   'failed full disk', 'refused')
   end
 end

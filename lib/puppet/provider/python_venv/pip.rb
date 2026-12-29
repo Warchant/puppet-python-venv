@@ -3,6 +3,7 @@
 require 'json'
 require 'digest'
 require 'set'
+require 'find'
 require 'fileutils'
 require 'securerandom'
 require 'puppet/util/package'
@@ -54,6 +55,10 @@ Puppet::Type.type(:python_venv).provide(:pip) do
   # wheel_dir could not be filled (network, index). The next run continues; a new venv
   # does not help, so this error starts no second build and does not count as an attempt.
   const_set(:DownloadError, Class.new(Puppet::Error))
+  # The disk is full. Another build would fill it again, and could download everything again
+  const_set(:DiskFull, Class.new(Puppet::Error))
+  # A new build needs this much space, in sizes of the active venv
+  const_set(:SPACE_FACTOR, 1.1)
   # Linux system call renameat2: its number by CPU, and two values from its headers
   const_set(:RENAMEAT2, { 'x86_64' => 316, 'aarch64' => 276, 'arm' => 382 }.freeze)
   const_set(:AT_FDCWD, -100)
@@ -356,7 +361,7 @@ sys.exit(0 if result['ok'] else 1)
   # Stdlib only. argv: <wheel_dir> <report.json or --pip> <ca file or ''> [<attempts> <backoff s>].
   # Prints one JSON object; exit 0 only when every file is present.
   const_set(:FETCH_SCRIPT, <<-'PYTHON')
-import ast, base64, functools, gzip, hashlib, json, netrc, os, re, shutil, ssl, subprocess, sys, tarfile, time, zipfile
+import ast, base64, errno, functools, gzip, hashlib, json, netrc, os, re, shutil, ssl, subprocess, sys, tarfile, time, zipfile, zlib
 from html.parser import HTMLParser
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -373,6 +378,7 @@ SHORT_TRY = 2         # attempts for a file or a page after another one gave up:
                       # is probably down, and the run must not wait again for each file
 MAX_BACKOFF = 30      # seconds
 STALE_PART = 7 * 24 * 3600
+ALGORITHMS = {a for a in hashlib.algorithms_available if not a.startswith('shake')}  # shake has no fixed length
 PYPI = 'https://pypi.org/simple'  # the index of pip when none is configured
 
 
@@ -382,6 +388,15 @@ class Fatal(Exception):
 
 class NotThere(Fatal):
     pass
+
+
+class DiskFull(Fatal):
+    pass
+
+
+def is_hex(digest):
+    """Pure: a digest is part of a file name, so it must not have other characters."""
+    return isinstance(digest, str) and re.match(r'[0-9a-fA-F]+\Z', digest) is not None
 
 
 def plan(report):
@@ -404,9 +419,12 @@ def plan(report):
         if not hashes and '=' in (archive.get('hash') or ''):
             algo, _, digest = archive['hash'].partition('=')
             hashes[algo] = digest
-        usable = sorted(a for a in hashes if a in hashlib.algorithms_available)
+        usable = sorted(a for a in hashes if a in ALGORITHMS)
         algo = 'sha256' if 'sha256' in usable else (usable[0] if usable else None)
-        items.append({'name': name, 'url': url, 'algo': algo, 'digest': hashes.get(algo),
+        if algo and not is_hex(hashes[algo]):
+            errors.append('%s: not a hash: %r' % (name, hashes[algo]))
+            continue
+        items.append({'name': name, 'url': url, 'algo': algo, 'digest': hashes[algo].lower() if algo else None,
                       'local': unquote(parts.path) if parts.scheme == 'file' else None})
     return items, skipped, errors
 
@@ -513,7 +531,10 @@ class Links(HTMLParser):
     def __init__(self, text):
         super().__init__()
         self.found = []
-        self.feed(text)
+        try:
+            self.feed(text)
+        except (AssertionError, NotImplementedError):  # broken markup: keep the links before it
+            pass
 
     def handle_starttag(self, tag, attrs):
         if tag == 'a':
@@ -541,10 +562,13 @@ def newest_pip(links, page, python):
     """Pure: (version, report entry) of the newest pip wheel for this python, or None."""
     found = []
     for link in links:
-        url, _, fragment = urljoin(page, link.get('href') or '').partition('#')
-        m = re.match(r'pip-(\d+(?:\.\d+)*)-py3-none-any\.whl$', url.rsplit('/', 1)[-1])
+        try:
+            url, _, fragment = urljoin(page, link.get('href') or '').partition('#')
+        except ValueError:  # not a URL
+            continue
+        m = re.match(r'pip-(\d{1,9}(?:\.\d{1,9})*)-py3-none-any\.whl$', url.rsplit('/', 1)[-1])
+        algo, _, digest = fragment.partition('=')
         if m and 'data-yanked' not in link and supports(link.get('data-requires-python'), python):
-            algo, _, digest = fragment.partition('=')
             info = {'url': url, 'archive_info': {'hashes': {algo: digest}}}
             found.append((tuple(int(n) for n in m.group(1).split('.')), {'download_info': info}))
     return max(found, key=lambda n: n[0], default=None)
@@ -565,7 +589,7 @@ def read_page(opener, url, attempts, base):
             last = e
             if e.code < 500 and e.code not in (408, 429):
                 raise (NotThere if e.code in (404, 410) else Fatal)(http_error(e))
-        except (OSError, EOFError, HTTPException) as e:
+        except (OSError, EOFError, zlib.error, HTTPException) as e:
             last = e
     raise Fatal('%s: %s' % (type(last).__name__, last))
 
@@ -685,8 +709,33 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def remove(path):
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def receive(resp, path, mode):
+    """Write the body to a file. Returns the number of bytes."""
+    got = 0
+    with open(path, mode) as f:
+        try:
+            while True:
+                # read1 gives the data that is there. read waits for a full block, and
+                # loses all of it when the connection breaks.
+                chunk = resp.read1(PROGRESS)
+                if not chunk:
+                    return got
+                f.write(chunk)
+                f.flush()  # so a kill loses nothing
+                got += len(chunk)
+        finally:
+            os.fsync(f.fileno())
+
+
 def fetch_once(opener, item, part):
-    """One request. Appends to the part file when the server continues at its end."""
+    """One request. Appends to the part file when the server continues at its end. An answer that
+    starts at zero does not replace the bytes that are there before it is complete and correct:
+    it can be a page of a proxy."""
     offset = os.path.getsize(part) if os.path.exists(part) else 0
     req = Request(item['url'], headers={'Accept-Encoding': 'identity', 'User-Agent': 'python-venv-wheel-fetch'})
     if offset:
@@ -695,50 +744,56 @@ def fetch_once(opener, item, part):
         resp = opener.open(req, timeout=TIMEOUT)
     except HTTPError as e:
         if e.code == 416 and offset:  # no bytes after the part: it is complete, or it is another file
+            if e.headers.get('Content-Range') not in (None, 'bytes */%d' % offset):
+                os.remove(part)
+                raise OSError('the part file had %d bytes, but the server has %r' % (offset, e.headers['Content-Range']))
             return
         if e.code < 500 and e.code not in (408, 429):
             raise Fatal(http_error(e))
         raise
     with resp:
-        status = getattr(resp, 'status', None)
-        append = status == 206
-        if append and not (resp.headers.get('Content-Range') or '').startswith('bytes %d-' % offset):
-            raise OSError('unexpected Content-Range %r' % resp.headers.get('Content-Range'))
-        length = resp.headers.get('Content-Length')
-        got = 0
-        with open(part, 'ab' if append else 'wb') as f:
+        length = getattr(resp, 'length', None)  # Content-Length, or None if it is not a number
+        if getattr(resp, 'status', None) == 206:
+            text = resp.headers.get('Content-Range') or ''
+            m = re.match(r'bytes (\d+)-\d+/(\d+|\*)\Z', text)
+            if not m or int(m.group(1)) != offset:
+                raise OSError('unexpected Content-Range %r' % text)
+            got = receive(resp, part, 'ab')
+            if m.group(2) != '*':  # the server can send less than the rest of the file
+                length = int(m.group(2)) - offset
+        elif offset:
+            fresh = part[:-len('.part')] + '.new'
             try:
-                while True:
-                    # read1 gives the data that is there. read waits for a full block, and
-                    # loses all of it when the connection breaks.
-                    chunk = resp.read1(PROGRESS)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    f.flush()  # so a kill loses nothing
-                    got += len(chunk)
+                receive(resp, fresh, 'wb')
+                problem = check(fresh, item)
+                if problem:
+                    raise OSError('the server sent the file from its start, and it is not correct (%s)' % problem)
+                os.replace(fresh, part)
             finally:
-                os.fsync(f.fileno())
-        if length is not None and got < int(length):
-            raise OSError('connection closed after %d of %s bytes' % (got, length))
+                remove(fresh)
+            return
+        else:
+            got = receive(resp, part, 'wb')
+        if length is not None and got < length:
+            raise OSError('connection closed after %d of %d bytes' % (got, length))
 
 
 def store(opener, item, wheel_dir, incoming, attempts, base):
     """Returns 'present', 'cached' or 'downloaded'; raises Fatal when the file cannot be stored now."""
     target = os.path.join(wheel_dir, item['name'])
+    key = item['digest'] or hashlib.sha256(item['url'].encode('utf-8')).hexdigest()
+    part = os.path.join(incoming, key + '.part')
     in_wheel_dir = item['local'] and os.path.realpath(item['local']) == os.path.realpath(target)
     if os.path.isfile(target):
         problem = archive_error(target, item['name']) if in_wheel_dir else check(target, item)
         if problem is None:
+            remove(part)
             return 'present'
         if in_wheel_dir:  # pip resolved to this damaged file, so there is no other source now
             os.remove(target)
             raise Fatal('damaged file removed from wheel_dir (%s); the next run downloads it again' % problem)
     elif in_wheel_dir:
         raise Fatal('file is missing')
-
-    key = item['digest'] or hashlib.sha256(item['url'].encode('utf-8')).hexdigest()
-    part = os.path.join(incoming, key + '.part')
 
     def finish():
         os.chmod(part, 0o644)
@@ -748,9 +803,18 @@ def store(opener, item, wheel_dir, incoming, attempts, base):
     def size():
         return os.path.getsize(part) if os.path.exists(part) else 0
 
-    if copy_from_pip_cache(item, part):
-        finish()
-        return 'cached'
+    def stop_on_full_disk(e):  # the device needs the space more than the next run needs the part
+        if e.errno in (errno.ENOSPC, errno.EDQUOT):
+            remove(part)
+            raise DiskFull('%s; the part file is deleted' % e)
+
+    try:
+        if copy_from_pip_cache(item, part):
+            finish()
+            return 'cached'
+    except OSError as e:
+        stop_on_full_disk(e)
+        raise
 
     # A bad link can cut a large file many times. Thus only a request without progress uses
     # one of the attempts, and progress gives them all back.
@@ -763,6 +827,8 @@ def store(opener, item, wheel_dir, incoming, attempts, base):
         except Fatal:
             raise
         except (OSError, HTTPException) as e:
+            if isinstance(e, OSError):
+                stop_on_full_disk(e)
             last = '%s: %s' % (type(e).__name__, e)
         else:
             last = check(part, item)
@@ -786,7 +852,8 @@ def remove_stale_parts(incoming):
     for name in os.listdir(incoming):
         path = os.path.join(incoming, name)
         try:
-            if name.endswith('.part') and now - os.path.getmtime(path) > STALE_PART:
+            # A run that was killed can leave a .new file. No run continues it.
+            if name.endswith('.new') or (name.endswith('.part') and now - os.path.getmtime(path) > STALE_PART):
                 os.remove(path)
         except OSError:
             pass
@@ -822,6 +889,9 @@ def main():
             tries = attempts
             if not item['name'].endswith('.whl'):
                 archives.append(item['name'])
+        except DiskFull as e:
+            errors.append('%s: %s' % (item['name'], e))
+            break
         except Fatal as e:
             errors.append('%s: %s' % (item['name'], e))
             tries = min(SHORT_TRY, attempts)
@@ -962,9 +1032,19 @@ sys.exit(0 if result['ok'] else 1)
     Digest::SHA256.hexdigest(File.read(file_path))
   end
 
+  # pip uses str.splitlines of python: it knows more line ends than Ruby
+  const_set(:LINE_END, %r{\r\n|[\n\r\v\f\u001c-\u001e\u0085\u2028\u2029]})
+
+  # The text of a requirements file. Each byte is a character in Latin-1, so the names in a file
+  # that is not UTF-8 (for example because of one comment) can be read too.
+  def requirements_text(file_path)
+    text = File.binread(file_path).force_encoding(Encoding::UTF_8).delete_prefix("\uFEFF")
+    text.valid_encoding? ? text : text.force_encoding(Encoding::ISO_8859_1).encode(Encoding::UTF_8)
+  end
+
   # Parse requirements from a requirements.txt file, ignoring comments and empty lines
   def parse_requirements_file(file_path)
-    File.readlines(file_path).map { |line|
+    requirements_text(file_path).split(self.class::LINE_END).map { |line|
       # Remove inline comments
       line = line.split('#').first || ''
       # Strip whitespace
@@ -1034,6 +1114,16 @@ sys.exit(0 if result['ok'] else 1)
     File.realpath(exe)
   end
 
+  # Pure: can the new venv be much smaller than the old one? Then the size of the old one does
+  # not tell how much space the build needs, and the build can be the way to get space back.
+  def can_shrink?(old_inputs, new_inputs)
+    return true unless old_inputs.is_a?(Hash)
+    return true if old_inputs['system_site_packages'] != new_inputs['system_site_packages']
+
+    old, new = [old_inputs, new_inputs].map { |i| classify_requirements(i).values_at(:names, :opaque).sum(Set.new) }
+    !(old - new).empty?
+  end
+
   # Policy for incremental => true (pure: no I/O). Returns nil when the new inputs can be
   # installed on top of a venv built from the old inputs, otherwise the reason why not.
   # `pip install -r` never removes a package, so a removed requirement needs a new venv.
@@ -1043,12 +1133,15 @@ sys.exit(0 if result['ok'] else 1)
 
     old = classify_requirements(old_inputs)
     new = classify_requirements(new_inputs)
-    opaque = old[:opaque] || new[:opaque]
+    opaque = old[:opaque].first || new[:opaque].first
     return "requirement line cannot be compared: #{mask_login(opaque)}" if opaque
     return 'pip options in the requirements changed' if old[:options] != new[:options]
 
     removed = old[:names] - new[:names]
     return "requirements were removed: #{removed.sort.join(', ')}" unless removed.empty?
+
+    # 0.1.x wrote an empty list for a file that is not UTF-8, so it can be wrong
+    return 'the committed state has an empty requirements list' if old_inputs.any? { |k, v| k.start_with?('file_list:') && Array(v).empty? }
 
     nil
   end
@@ -1056,25 +1149,31 @@ sys.exit(0 if result['ok'] else 1)
   private
 
   # Split the requirement lines of an inputs hash into package names (PEP 503 form),
-  # option lines, and the first line that cannot be compared (nested files, URLs, paths).
+  # option lines, and lines that cannot be compared (nested files, URLs, paths).
   def classify_requirements(inputs)
     lines = inputs.select { |k, _| k.start_with?('file_list:') || k == 'individual_requirements_list' }
-                  .values.flatten.grep(String)
-    result = { names: Set.new, options: Set.new, opaque: nil }
+                  .values.flatten.grep(String).flat_map { |l| l.split(self.class::LINE_END) }.map(&:strip).reject(&:empty?)
+    result = { names: Set.new, options: Set.new, opaque: Set.new }
     lines.each do |line|
       next if line.start_with?('--hash') || line == '\\'
 
       if line.start_with?('-')
         result[:options] << line
-        result[:opaque] ||= line if line.match?(%r{\A(-[rce]|--requirement|--constraint|--editable)})
-      elsif line.include?('://') || line.start_with?('.', '/')
-        result[:opaque] ||= line
+        result[:opaque] << line if line.match?(%r{\A-[rce]}) || long_option?(line, ['--requirement', '--constraint', '--editable'])
+      elsif line.include?('://') || line.match?(%r{(\A|@\s*)[\w+.-]+:}) || line.start_with?('.', '/')
+        result[:opaque] << line
       else
         name = line.split(%r{[\s;@\[=<>!~\\]}, 2).first.to_s.downcase.gsub(%r{[-_.]+}, '-')
-        name.empty? ? (result[:opaque] ||= line) : (result[:names] << name)
+        name.empty? ? (result[:opaque] << line) : (result[:names] << name)
       end
     end
     result
+  end
+
+  # Pure: is the line one of these options? pip accepts a short form too, such as `--requirem`.
+  def long_option?(line, options)
+    name = line[%r{\A--\w[\w-]*}]
+    !name.nil? && options.any? { |o| o.start_with?(name) }
   end
 
   def compute_out_of_sync_reason
@@ -1094,7 +1193,7 @@ sys.exit(0 if result['ok'] else 1)
     end
 
     inputs = committed_inputs(state)
-    unless inputs == expected
+    unless without_lists(inputs) == without_lists(expected)
       log_input_changes(expected, inputs.is_a?(Hash) ? inputs : {})
       return self.class::REQUIREMENTS_CHANGED
     end
@@ -1117,7 +1216,13 @@ sys.exit(0 if result['ok'] else 1)
 
   # A 0.1.0 state file: same requirement keys (no system_site_packages) plus pip_freeze_hash
   def legacy_state_matches?(state, expected)
-    state.reject { |k, _| k == 'pip_freeze_hash' } == expected.reject { |k, _| k == 'system_site_packages' }
+    without_lists(state).reject { |k, _| k == 'pip_freeze_hash' } == without_lists(expected).reject { |k, _| k == 'system_site_packages' }
+  end
+
+  # The inputs to compare. The list of a file is only for messages and for incremental_blocker:
+  # the hash of the file tells if it changed. An older version can have read the list in another way.
+  def without_lists(inputs)
+    inputs.is_a?(Hash) ? inputs.reject { |k, _| k.start_with?('file_list:') } : inputs
   end
 
   # Is this a state file of 0.1.0? It has no format number, but keys for the requirements.
@@ -1171,10 +1276,17 @@ sys.exit(0 if result['ok'] else 1)
       remove_stale_builds(keep: staging && File.basename(staging))
       dir = staging && upgrade_in_copy(staging, expected, base_python)
       unless dir
+        require_space unless can_shrink?(active_inputs, expected)
         Puppet.notice("Python venv #{venv_path}: building a new venv next to the active one (#{reason})")
         dir = build_with_retry(expected, base_python) { new_build_dir(expected) }
       end
-      switch_to(dir)
+      begin
+        switch_to(dir)
+      rescue SystemCallError => e
+        # Not when it is the active venv already: a step after the switch can fail too
+        remove_failed_copy(dir) if disk_full?(e) && active_build != File.basename(dir)
+        raise
+      end
       remove_stale_builds
     else
       Puppet.notice("Python venv #{venv_path}: rebuilding in place (#{reason})")
@@ -1241,7 +1353,9 @@ sys.exit(0 if result['ok'] else 1)
     begin
       # Written just before pip changes the copy, so an install that is killed counts too
       install_in_copy { File.write(incremental_attempts_file(staging), "#{attempt}\n") }
-    rescue Puppet::Error => e
+    rescue Puppet::Error, SystemCallError => e
+      stop_on_full_disk(e, staging)
+      raise unless e.is_a?(Puppet::Error)
       raise Puppet::Error, "#{e.message}; the copy #{staging} is kept and the upgrade continues at the next run"
     end
     commit_copy(staging, expected, base_python)
@@ -1276,6 +1390,7 @@ sys.exit(0 if result['ok'] else 1)
     write_state(expected, result, base_python)
     staging
   rescue StandardError => e
+    stop_on_full_disk(e, staging)
     Puppet.warning("Python venv #{venv_path}: upgraded copy #{staging} is not usable (#{e.message}); building from scratch")
     remove_failed_copy(staging)
     nil
@@ -1296,6 +1411,7 @@ sys.exit(0 if result['ok'] else 1)
       remove_build(staging)
     end
 
+    require_space
     result = run_verifier('hash')
     unless result['ok']
       Puppet.notice("Python venv #{venv_path}: no incremental upgrade (active venv failed verification: #{format_errors(result)})")
@@ -1314,6 +1430,7 @@ sys.exit(0 if result['ok'] else 1)
       File.rename(tmp, staging)
       true
     rescue Puppet::ExecutionFailure, SystemCallError => e
+      stop_on_full_disk(e, tmp)
       Puppet.warning("Python venv #{venv_path}: could not copy the active venv (#{e.message}); building from scratch")
       remove_failed_copy(tmp)
       false
@@ -1330,6 +1447,59 @@ sys.exit(0 if result['ok'] else 1)
     File.exist?(file) ? File.read(file).to_i : 0
   end
 
+  # Refuse a build that needs a second venv, before it writes anything, when the disk has not
+  # enough space for one of the same size and some more. Otherwise each run would fill the disk
+  # and wear the flash. No check without an active venv, or when `df` gives no number.
+  def require_space
+    return unless File.directory?(venv_path)
+
+    free = free_space(File.dirname(venv_path))
+    needed = (disk_usage(File.realpath(venv_path)) * self.class::SPACE_FACTOR).ceil
+    return if free.nil? || free >= needed
+
+    raise self.class::DiskFull, "not enough disk space for a new build of #{venv_path}: it needs about #{needed >> 20} MB " \
+                                "(the size of the active venv and 10 % more), and #{free >> 20} MB are free. The active venv stays"
+  end
+
+  # The free bytes on the filesystem of a directory, or nil
+  def free_space(dir)
+    line = execute(['df', '-Pk', dir], failonfail: true, combine: false).to_s.lines.last.to_s
+    kilobytes = line[%r{\s(\d+)\s+\d+%\s}, 1]
+    kilobytes && (kilobytes.to_i * 1024)
+  rescue Puppet::ExecutionFailure
+    nil
+  end
+
+  # The bytes that a directory uses on the disk. An application can delete a file at any time.
+  def disk_usage(dir)
+    Find.find(dir).sum do |f|
+      File.lstat(f).blocks * 512
+    rescue Errno::ENOENT
+      0
+    end
+  end
+
+  # The inputs that the active venv was built from, or nil
+  def active_inputs
+    state = File.directory?(venv_path) ? load_requirements_state : nil
+    state && committed_inputs(state)
+  rescue SystemCallError # a damaged venv of 0.1.0 has no pyvenv.cfg
+    nil
+  end
+
+  # On a full disk: delete the copy, so that the device has its space back until the next run,
+  # and raise. pip, python and cp write the same text as Ruby.
+  def stop_on_full_disk(error, copy)
+    return unless disk_full?(error)
+
+    remove_failed_copy(copy)
+    raise self.class::DiskFull, "#{error.message}; the disk is full: the active venv stays, and the unfinished copy is deleted"
+  end
+
+  def disk_full?(error)
+    error.message.match?(%r{No space left on device|Disk quota exceeded})
+  end
+
   def remove_failed_copy(dir)
     remove_build(dir)
   rescue StandardError => e
@@ -1342,6 +1512,8 @@ sys.exit(0 if result['ok'] else 1)
   rescue self.class::DownloadError
     raise
   rescue Puppet::Error => e
+    raise if disk_full?(e)
+
     Puppet.warning("Python venv #{venv_path}: build failed (#{e.message}); retrying without pip cache")
     build(yield, expected, base_python, use_cache: false)
   end
@@ -1581,7 +1753,7 @@ sys.exit(0 if result['ok'] else 1)
     begin
       execute(cmd, failonfail: true, combine: true)
     rescue Puppet::ExecutionFailure => e
-      raise Puppet::Error, "Failed to create virtual environment at #{venv_path}: #{e.message}"
+      raise Puppet::Error, "Failed to create virtual environment at #{venv_path}: #{e.message}#{full_disk_text}"
     end
 
     # Verify venv was created successfully
@@ -1596,6 +1768,17 @@ sys.exit(0 if result['ok'] else 1)
 
     # Upgrade pip to ensure we have latest features
     upgrade_pip
+  end
+
+  # `python -m venv` does not show why ensurepip failed. The files of the failed venv are still
+  # there, so on a full disk a write fails too. Returns the text of that error, or ''.
+  def full_disk_text
+    File.binwrite(File.join(venv_dir, '.space'), SecureRandom.random_bytes(1 << 20))
+    ''
+  rescue Errno::ENOSPC, Errno::EDQUOT => e
+    "; #{e.message}"
+  rescue SystemCallError
+    ''
   end
 
   # Best effort: a failed upgrade keeps the bundled pip, and a pip broken by a partial
@@ -1770,7 +1953,7 @@ sys.exit(0 if result['ok'] else 1)
   # Does pip check a hash for each package? One `--hash` in a file is sufficient.
   def hash_checking?(files)
     resource[:pip_args].include?('--require-hashes') ||
-      files.any? { |f| File.read(f).match?(%r{(\A|\s)--(hash|require-hashes)\b}) }
+      files.any? { |f| requirements_text(f).match?(%r{(\A|\s)--(hash|require-hashes)\b}) }
   end
 
   # Before the index is used: renew a pip that downloads whole files to resolve

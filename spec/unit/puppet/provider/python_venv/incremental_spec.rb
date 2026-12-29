@@ -29,6 +29,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   # One result for each verifier call; the last one repeats
   let(:verifier_results) { [verifier_ok] }
   let(:verified_dirs) { [] }
+  let(:free_kb) { [1_000_000] }
   let(:pip_version) { 'pip 26.3 from /somewhere (python 3.11)' }
 
   def make_venv(dir)
@@ -41,12 +42,16 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   end
 
   # `python -m venv <dir>` and `cp -a <from> <to>` act on the disk; all other commands
-  # are only recorded. `fail_on` makes the matching commands fail.
-  def stub_execute(fail_on: nil)
+  # are only recorded, but not `df`. `fail_on` makes the matching commands fail.
+  def stub_execute(fail_on: nil, error: nil)
     allow(provider).to receive(:execute) do |cmd, opts|
+      if cmd.first == 'df'
+        text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 9999999 1 #{free_kb.first} 1% /\n"
+        next Puppet::Util::Execution::ProcessOutput.new(text, 0)
+      end
       commands << cmd
       failed = fail_on&.call(cmd)
-      raise Puppet::ExecutionFailure, "#{cmd.first(4).join(' ')} failed" if failed && opts[:failonfail]
+      raise Puppet::ExecutionFailure, error || "#{cmd.first(4).join(' ')} failed" if failed && opts[:failonfail]
       next Puppet::Util::Execution::ProcessOutput.new('failed', 1) if failed
       make_venv(cmd.last) if cmd[1..2] == ['-m', 'venv']
       FileUtils.cp_r(cmd[2], cmd[3]) if cmd[0..1] == ['cp', '-a']
@@ -215,6 +220,115 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       end
     end
 
+    context 'when the disk has not enough space for a second venv' do
+      def size_kb
+        Dir.glob(File.join(builds, active, '**', '*'), File::FNM_DOTMATCH).uniq.sum { |f| File.lstat(f).blocks } / 2
+      end
+
+      # Free space, compared with the size of the active venv
+      def disk(factor)
+        File.binwrite(File.join(venv, 'large'), 'x' * 1_000_000)
+        free_kb[0] = (size_kb * factor).to_i
+      end
+
+      it 'fails before it writes anything' do
+        disk(1.05)
+        before = active
+        expect { provider.sync_requirements }
+          .to raise_error(described_class::DiskFull, %r{\Anot enough disk space for a new build of #{venv}: it needs about 1 MB .* and 1 MB are free\. The active venv stays\z})
+        expect(commands).to be_empty
+        expect(verified_dirs).to be_empty
+        expect(build_dirs).to eq([before])
+      end
+
+      it 'starts when there is space for the same size and 10 % more' do
+        disk(1.15)
+        provider.sync_requirements
+        expect(active).to match(%r{\Aincremental-})
+      end
+
+      it 'deletes old builds before it looks at the free space' do
+        FileUtils.mkdir_p(File.join(builds, 'old'))
+        disk(0)
+        expect { provider.sync_requirements }.to raise_error(described_class::DiskFull)
+        expect(build_dirs).to eq([active])
+      end
+
+      it 'continues in a copy that is there already' do
+        stub_execute(fail_on: ->(cmd) { pip_install?(cmd) })
+        expect { provider.sync_requirements }.to raise_error(Puppet::Error, %r{is kept})
+        stub_execute
+        disk(0)
+        next_run
+        expect(active).to match(%r{\Aincremental-})
+      end
+
+      it 'refuses also a build from scratch, but not when a requirement was removed' do
+        disk(0)
+        File.write(req_file, "six==1.17.0\n--pre\n")
+        expect { provider.sync_requirements }.to raise_error(described_class::DiskFull)
+        expect(commands).to be_empty
+
+        File.write(req_file, "idna==3.7\n")
+        next_run
+        expect(from_scratch?).to be true
+      end
+
+      it 'counts the space of a venv while an application deletes a file in it' do
+        gone = File.join(venv, 'gone')
+        allow(Find).to receive(:find).and_return([File.join(venv, 'from_old_venv'), gone].each)
+        expect(provider.send(:disk_usage, venv)).to eq(File.lstat(File.join(venv, 'from_old_venv')).blocks * 512)
+      end
+
+      it 'starts when df gives no number' do
+        disk(0)
+        allow(provider).to receive(:free_space).and_return(nil)
+        provider.sync_requirements
+        expect(active).to match(%r{\Aincremental-})
+      end
+    end
+
+    context 'when the disk is full' do
+      { 'cp' => ->(cmd) { cmd.first == 'cp' }, 'the change of the paths' => ->(cmd) { cmd.include?(described_class::RELOCATE_SCRIPT) },
+        'pip' => ->(cmd) { cmd.include?('-r') }, 'sync' => ->(cmd) { cmd.first == 'sync' } }.each do |name, matches|
+        it "deletes the copy when #{name} fails, and does not build from scratch" do
+          before = active
+          stub_execute(fail_on: matches, error: 'OSError: [Errno 28] No space left on device')
+          expect { provider.sync_requirements }.to raise_error(described_class::DiskFull, %r{No space left on device.*the active venv stays, and the unfinished copy is deleted})
+          expect(build_dirs).to eq([before])
+          expect(active).to eq(before)
+          expect(from_scratch?).to be false
+
+          stub_execute
+          next_run
+          expect(active).to match(%r{\Aincremental-})
+        end
+      end
+
+      it 'deletes the copy when a file of the module does not fit' do
+        allow(File).to receive(:write).and_call_original
+        allow(File).to receive(:write).with(%r{\.incremental_attempts\z}, anything).and_raise(Errno::ENOSPC)
+        expect { provider.sync_requirements }.to raise_error(described_class::DiskFull)
+        expect(build_dirs).to eq([active])
+      end
+
+      it 'keeps the copy when a file cannot be written for another reason' do
+        allow(File).to receive(:write).and_call_original
+        allow(File).to receive(:write).with(%r{\.incremental_attempts\z}, anything).and_raise(Errno::EIO)
+        expect { provider.sync_requirements }.to raise_error(Errno::EIO)
+        expect(staging_name).to match(%r{\Aincremental-})
+      end
+    end
+
+    # 0.1.x can have read the file in another way, for example with a byte order mark
+    it 'does nothing when only the list of a file is different in the committed state' do
+      File.write(req_file, "six==1.16.0\n")
+      state = JSON.parse(File.read(File.join(venv, '.requirements_state')))
+      state['inputs']["file_list:#{req_file}"] = ["\uFEFFsix==1.16.0"]
+      File.write(File.join(venv, '.requirements_state'), JSON.generate(state))
+      expect(provider.requirements_in_sync?).to be true
+    end
+
     context 'when the upgraded copy fails verification' do
       let(:verifier_results) { [verifier_ok, verifier_ok, verifier_failed, verifier_ok] }
 
@@ -341,6 +455,14 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
   end
 
+  it 'rebuilds a venv of 0.1.0 that has no pyvenv.cfg' do
+    marker = File.join(venv, '.requirements_state')
+    File.write(marker, JSON.generate(JSON.parse(File.read(marker))['inputs'].reject { |k, _| k == 'system_site_packages' }))
+    File.delete(File.join(venv, 'pyvenv.cfg'))
+    provider.create
+    expect(from_scratch?).to be true
+  end
+
   context 'when the upgrade and the build from scratch fail' do
     before(:each) { File.write(req_file, "six==1.17.0\n") }
 
@@ -406,7 +528,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     provider.sync_requirements
     name = active
     marker = File.join(venv, '.requirements_state')
-    File.write(marker, File.read(marker).gsub('1.17.0', '1.16.0'))
+    File.write(marker, File.read(marker).gsub('1.17.0', '1.16.0').gsub(Digest::SHA256.file(req_file).hexdigest, 'a' * 64))
     next_run
     expect(from_scratch?).to be true
     expect(active).not_to eq(name)
@@ -436,6 +558,30 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     provider.sync_requirements
     expect(from_scratch?).to be true
     expect(commands.none? { |c| c.first == 'cp' }).to be true
+  end
+
+  describe '#can_shrink?' do
+    def inputs(lines, system_site_packages: false)
+      { 'file_list:/r.txt' => lines, 'system_site_packages' => system_site_packages }
+    end
+
+    [
+      ['a version changes', ['six==1'], ['six==2'], false],
+      ['a requirement is added', ['six==1'], ['idna==3', 'six==1'], false],
+      ['only an option changes', ['six==1'], ['--pre', 'six==1'], false],
+      ['a URL stays', ['six==1', 'x @ https://h.example/x-1.whl'], ['six==2', 'x @ https://h.example/x-1.whl'], false],
+      ['a requirement is removed', ['idna==3', 'six==1'], ['six==1'], true],
+      ['a URL is removed', ['six==1', 'x @ https://h.example/x-1.whl', 'y @ https://h.example/y-1.whl'], ['six==1', 'x @ https://h.example/x-1.whl'], true],
+    ].each do |description, old, new, expected|
+      it "is #{expected} when #{description}" do
+        expect(provider.can_shrink?(inputs(old), inputs(new))).to be expected
+      end
+    end
+
+    it 'is true when system_site_packages changes, and when the old inputs are not known' do
+      expect(provider.can_shrink?(inputs(['six==1']), inputs(['six==1'], system_site_packages: true))).to be true
+      expect(provider.can_shrink?(nil, inputs(['six==1']))).to be true
+    end
   end
 
   describe '#incremental_blocker' do

@@ -111,10 +111,9 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(provider.calculate_expected_state.keys).to eq(["file:#{req_file}", "file_list:#{req_file}", 'system_site_packages'])
     end
 
-    it 'warns when a file is not valid UTF-8, and tracks its hash only' do
+    it 'tracks a file that is not valid UTF-8' do
       File.binwrite(req_file, "six==1.16.0 # \xff\n")
-      expect(Puppet).to receive(:warning).with(%r{Failed to parse})
-      expect(provider.calculate_expected_state).to include("file:#{req_file}" => Digest::SHA256.file(req_file).hexdigest, "file_list:#{req_file}" => [])
+      expect(provider.calculate_expected_state).to include("file:#{req_file}" => Digest::SHA256.file(req_file).hexdigest, "file_list:#{req_file}" => ['six==1.16.0'])
     end
 
     it 'raises when a requirements file is missing' do
@@ -363,6 +362,23 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     end
   end
 
+  describe '#free_space' do
+    # A long device name, and spaces in the mount point
+    [["Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 14384136 11244904 2386864 83% /\n", 2_386_864 * 1024],
+     ["Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 10 10 0 100% /my 5% disk\n", 0],
+     ["Filesystem 1024-blocks Used Available Capacity Mounted on\nnone - - - - /x\n", nil], ['', nil]].each do |text, bytes|
+      it "is #{bytes.inspect} for #{text.lines.last.inspect}" do
+        expect(provider).to receive(:execute).with(['df', '-Pk', tmpdir], failonfail: true, combine: false).and_return(process_output(text, 0))
+        expect(provider.send(:free_space, tmpdir)).to eq(bytes)
+      end
+    end
+
+    it 'is nil when df fails' do
+      allow(provider).to receive(:execute).and_raise(Puppet::ExecutionFailure, 'df: not found')
+      expect(provider.send(:free_space, tmpdir)).to be_nil
+    end
+  end
+
   describe '#create with atomic => true (build aside, then switch)' do
     let(:resource_params) { super().merge(atomic: true, incremental: false) }
     let(:commands) { [] }
@@ -371,7 +387,8 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     let(:builds) { File.join(tmpdir, '.venv.builds') }
 
     # python -m venv <dir> creates the venv in the build directory passed to it
-    def stub_execute(fail_on: nil, zero_sized: nil)
+    def stub_execute(fail_on: nil, zero_sized: nil, error: nil)
+      allow(provider).to receive(:free_space).and_return(nil)
       allow(provider).to receive(:execute) do |cmd, opts|
         commands << cmd
         if cmd[1..2] == ['-m', 'venv']
@@ -379,7 +396,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
           File.write(File.join(cmd.last, zero_sized), '') if zero_sized
         end
         failed = fail_on&.call(cmd)
-        raise Puppet::ExecutionFailure, "#{cmd.join(' ')} failed" if failed && opts[:failonfail]
+        raise Puppet::ExecutionFailure, error || "#{cmd.join(' ')} failed" if failed && opts[:failonfail]
         process_output('', failed ? 1 : 0)
       end
     end
@@ -783,6 +800,44 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(Puppet).to receive(:warning).with(%r{Failed to upgrade pip})
       provider.create
       expect(File.symlink?(venv)).to be true
+    end
+
+    # python, pip and cp write the text of the C library
+    { 'python -m venv' => ->(cmd) { cmd[1..2] == ['-m', 'venv'] }, 'pip' => ->(cmd) { cmd.include?('-r') }, 'sync' => ->(cmd) { cmd.first == 'sync' } }.each do |name, matches|
+      it "does not build a second time when the disk is full in #{name}" do
+        stub_execute(fail_on: matches, error: 'OSError: [Errno 28] No space left on device')
+        expect { provider.create }.to raise_error(Puppet::Error, %r{No space left on device})
+        expect(commands.count { |c| c[1..2] == ['-m', 'venv'] }).to eq(1)
+        expect(build_dirs).to be_empty
+      end
+    end
+
+    # python does not show the output of ensurepip
+    it 'finds a full disk also when python does not show it, and does not build a second time' do
+      stub_execute(fail_on: ->(cmd) { cmd[1..2] == ['-m', 'venv'] }, error: "Error: Command '['python3', '-m', 'ensurepip']' returned non-zero exit status 1.")
+      allow(File).to receive(:binwrite).with(%r{\A#{builds}/.*/\.space\z}, anything).and_raise(Errno::ENOSPC)
+      expect { provider.create }.to raise_error(Puppet::Error, %r{returned non-zero exit status 1\.; No space left on device})
+      expect(commands.size).to eq(1)
+      expect(build_dirs).to be_empty
+    end
+
+    it 'deletes the finished build when the disk is too full for the switch' do
+      allow(File).to receive(:symlink).and_raise(Errno::ENOSPC)
+      expect { provider.create }.to raise_error(Errno::ENOSPC)
+      expect(build_dirs).to be_empty
+    end
+
+    it 'keeps the active build when the disk is full after the switch' do
+      allow(provider).to receive(:fsync_dir).and_call_original
+      allow(provider).to receive(:fsync_dir).with(tmpdir).and_raise(Errno::ENOSPC)
+      expect { provider.create }.to raise_error(Errno::ENOSPC)
+      expect(File.exist?(File.join(venv, 'bin', 'python'))).to be true
+    end
+
+    it 'keeps the finished build when the switch fails for another reason' do
+      allow(File).to receive(:symlink).and_raise(Errno::EIO)
+      expect { provider.create }.to raise_error(Errno::EIO)
+      expect(build_dirs.size).to eq(1)
     end
 
     context 'when the first attempt fails verification' do

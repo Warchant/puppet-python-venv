@@ -145,7 +145,8 @@ Puppet::Type.newtype(:python_venv) do
       * `true` (default): build the new venv next to the active one and switch to it
         atomically (`path` becomes a symlink to the active build). Applications see the old
         venv or the new one, never a partial one, and a failed rebuild keeps the old venv.
-        Needs disk space for two venvs during a rebuild.
+        Needs disk space for two venvs during a rebuild. If the free space is less than the
+        size of the active venv and 10 % more, the run fails before it writes anything.
       * `false`: delete the venv and build it again in place. Needs disk space for one
         venv; the venv is unavailable during the rebuild, and stays unavailable if the
         rebuild fails, until a later run succeeds.
