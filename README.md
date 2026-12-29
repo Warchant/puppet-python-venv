@@ -62,6 +62,10 @@ uses two renames. If the second one fails, the old venv gets its path back. If t
 the power goes off between the two, the path is missing until the next run, which finishes the
 switch without network.
 
+If the files of an old build cannot be deleted, for example because a file system is mounted in
+it, the provider writes a warning and renames the build to `.<name>.builds/undeletable-<id>`. The
+next rebuild tries again.
+
 #### Disk space
 
 With `atomic => true`, an update needs space for a second venv until it is complete:
@@ -169,7 +173,9 @@ Notes:
   download. Thus the provider renews an older pip in the venv before it uses the index. It
   downloads the newest pip for the python of the venv in the same way as other files, and
   stores it in `wheel_dir`. Python 3.8 and older have no such pip: the provider then writes a
-  warning and uses the old one. pip 22.2 is the minimum.
+  warning and uses the old one. The same occurs when the index refuses that pip (no access, a
+  certificate that is not correct). After a network failure, the run fails, and the next one
+  continues the download. pip 22.2 is the minimum.
 - With `incremental => true`, only the files of new and changed packages are stored. To build
   a venv from scratch without network, `wheel_dir` must have the files of all packages.
 - A requirement that is a URL (`name @ https://...`) is stored too, but pip always reads it from

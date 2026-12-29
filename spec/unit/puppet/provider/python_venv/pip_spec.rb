@@ -520,6 +520,78 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(build_dirs).not_to include('interrupted')
     end
 
+    context 'when an old build cannot be deleted' do
+      # As with a mount point in it: it can get another name, but its files stay
+      def undeletable(text)
+        allow(FileUtils).to receive(:rm_r).and_wrap_original do |original, path, **options|
+          raise Errno::EBUSY, path if path.is_a?(String) && File.exist?(File.join(path, text))
+          original.call(path, **options)
+        end
+      end
+
+      def next_run
+        provider.remove_instance_variable(:@out_of_sync_reason) if provider.instance_variable_defined?(:@out_of_sync_reason)
+        provider.requirements_in_sync?
+      end
+
+      before(:each) do
+        provider.create
+        undeletable('busy')
+      end
+
+      ['.venv.builds/interrupted', '.venv.link.123'].each do |name|
+        it "warns once, and later runs change nothing (#{name})" do
+          old = File.join(tmpdir, name)
+          FileUtils.mkdir_p(File.join(old, 'busy'))
+          expect(next_run).to be false
+          expect(Puppet).to receive(:warning).with(%r{could not delete all files of an old build \(.*busy.*\)\. They are in #{builds}/undeletable-\h{8}; the next rebuild tries again}i).once
+          provider.sync_requirements
+          expect(next_run).to be true
+          expect(File.exist?(old)).to be false
+          expect(build_dirs.grep(%r{\Aundeletable-}).size).to eq(1)
+          expect(File.exist?(File.join(venv, 'bin', 'python'))).to be true
+        end
+      end
+
+      it 'deletes the other files' do
+        ['a', 'b', 'c'].each { |f| FileUtils.mkdir_p(File.join(builds, f)) }
+        FileUtils.mkdir_p(File.join(builds, 'b', 'busy'))
+        allow(Puppet).to receive(:warning)
+        next_run
+        provider.sync_requirements
+        expect(build_dirs.size).to eq(2)
+      end
+
+      it 'switches to a new build also when the old directory of a first switch cannot be deleted' do
+        FileUtils.mkdir_p(File.join(tmpdir, '.venv.link.123', 'busy'))
+        File.write(req_file, "six==1.17.0\n")
+        expect(Puppet).to receive(:warning).with(%r{could not delete all files}).once
+        provider.create
+        expect(next_run).to be true
+      end
+
+      it 'tries again at the next rebuild' do
+        aside = File.join(builds, 'undeletable-00000000')
+        FileUtils.mkdir_p(File.join(aside, 'busy'))
+        File.write(req_file, "six==1.17.0\n")
+        expect(Puppet).to receive(:warning).with(%r{could not delete all files}).once
+        provider.create
+        expect(next_run).to be true
+
+        Dir.glob(File.join(builds, 'undeletable-*', 'busy')).each { |dir| Dir.rmdir(dir) }
+        File.write(req_file, "six==1.18.0\n")
+        provider.create
+        expect(build_dirs.size).to eq(1)
+      end
+
+      it 'fails when the files cannot get another name too' do
+        FileUtils.mkdir_p(File.join(builds, 'interrupted', 'busy'))
+        next_run
+        allow(File).to receive(:rename).and_raise(Errno::EROFS)
+        expect { provider.sync_requirements }.to raise_error(Errno::EROFS)
+      end
+    end
+
     it 'does not touch the files of a venv with a name that starts with its link name' do
       other_builds = File.join(tmpdir, '.venv.link.blue.builds')
       FileUtils.mkdir_p(File.join(other_builds, 'active'))

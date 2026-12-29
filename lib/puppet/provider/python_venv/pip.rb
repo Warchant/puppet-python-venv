@@ -55,8 +55,12 @@ Puppet::Type.type(:python_venv).provide(:pip) do
   # wheel_dir could not be filled (network, index). The next run continues; a new venv
   # does not help, so this error starts no second build and does not count as an attempt.
   const_set(:DownloadError, Class.new(Puppet::Error))
+  # The same, but another run would get the same answer (no login, no access, a bad certificate)
+  const_set(:RefusedError, Class.new(self::DownloadError))
   # The disk is full. Another build would fill it again, and could download everything again
   const_set(:DiskFull, Class.new(Puppet::Error))
+  # The start of the name of an old build that could not be deleted
+  const_set(:SET_ASIDE, 'undeletable-')
   # A new build needs this much space, in sizes of the active venv
   const_set(:SPACE_FACTOR, 1.1)
   # Linux system call renameat2: its number by CPU, and two values from its headers
@@ -387,7 +391,11 @@ class Fatal(Exception):
     pass
 
 
-class NotThere(Fatal):
+class Refused(Fatal):
+    """Another run would get the same answer."""
+
+
+class NotThere(Refused):
     pass
 
 
@@ -511,19 +519,19 @@ def netrc_login(host):
 
 @functools.lru_cache(maxsize=None)  # a start of pip can need a second
 def pip_output(*args):
-    """The output of a pip command that uses no network, or '' if it fails."""
+    """The output of a pip command that uses no network, or None if it fails."""
     try:
-        out = subprocess.run([sys.executable, '-I', '-m', 'pip'] + list(args),
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=TIMEOUT).stdout
+        done = subprocess.run([sys.executable, '-I', '-m', 'pip'] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=TIMEOUT)
     except (OSError, subprocess.SubprocessError):
-        return ''
-    return out.decode('utf-8', 'replace')
+        return None
+    return done.stdout.decode('utf-8', 'replace') if done.returncode == 0 else None
 
 
 def pip_sources():
     """(option, URL) of the package sources of pip: pip_args, PIP_* variables, config files."""
     args = json.loads(os.environ.get('PYTHON_VENV_SOURCES') or '[]')
-    return parse_pip_args(args) + parse_pip_config(pip_output('config', 'list'))
+    return parse_pip_args(args) + parse_pip_config(pip_output('config', 'list') or '')
 
 
 def no_index():
@@ -531,7 +539,7 @@ def no_index():
     on = ('1', 'true', 'yes', 'on')
     if os.environ.get('PYTHON_VENV_NO_INDEX') or os.environ.get('PIP_NO_INDEX', '').strip().lower() in on:
         return True
-    for line in pip_output('config', 'list').splitlines():
+    for line in (pip_output('config', 'list') or '').splitlines():
         key, _, value = line.partition('=')
         if key.partition('.')[2] == 'no-index' and value.strip().strip('\'"').lower() in on:
             return True
@@ -601,10 +609,10 @@ def read_page(opener, url, attempts, base):
         except HTTPError as e:
             last = e
             if e.code < 500 and e.code not in (408, 429):
-                raise (NotThere if e.code in (404, 410) else Fatal)(http_error(e))
+                raise (NotThere if e.code in (404, 410) else Refused)(http_error(e))
         except (OSError, EOFError, zlib.error, HTTPException) as e:
             if is_certificate_error(e):
-                raise Fatal(certificate_error(e))
+                raise Refused(certificate_error(e))
             last = e
     raise Fatal('%s: %s' % (type(last).__name__, last))
 
@@ -614,9 +622,12 @@ def find_pip(opener, sources, attempts, base):
     pip is normal; an error counts only when no index has pip."""
     if no_index():
         return None
-    index = [url for option, url in sources if option == 'index-url'][:1] or [PYPI]
+    index = [url for option, url in sources if option == 'index-url'][:1]
+    if not index and pip_output('config', 'list') is None:  # not PyPI: the user can have another index
+        raise Refused('`pip config list` failed, so the index is not known; set --index-url in pip_args')
+    index = index or [PYPI]
     pages = [without_login(url).rstrip('/') + '/pip/' for url in index + [url for option, url in sources if option == 'extra-index-url']]
-    found, errors = [], []
+    found, errors, refused = [], [], True
     for page in pages:
         if urlsplit(page).scheme not in ('http', 'https'):
             continue
@@ -628,8 +639,9 @@ def find_pip(opener, sources, attempts, base):
             pass
         except Fatal as e:
             errors.append('%s: %s' % (urlsplit(page).hostname, e))
+            refused = refused and isinstance(e, Refused)
     if errors and not found:
-        raise Fatal('; '.join(errors))
+        raise (Refused if refused else Fatal)('; '.join(errors))
     return max(found, key=lambda n: n[0])[1] if found else None
 
 
@@ -645,7 +657,7 @@ def copy_from_pip_cache(item, part):
     one, a new file with the same URL cannot be told from the old one in the cache."""
     if not item['digest']:
         return False
-    body = cached_file(pip_output('cache', 'dir').strip(), item['url'])
+    body = cached_file((pip_output('cache', 'dir') or '').strip(), item['url'])
     if not os.path.isfile(body) or check(body, item):
         return False
     shutil.copyfile(body, part)
@@ -775,7 +787,7 @@ def fetch_once(opener, item, part):
                 raise OSError('the part file had %d bytes, but the server has %r' % (offset, e.headers['Content-Range']))
             return
         if e.code < 500 and e.code not in (408, 429):
-            raise Fatal(http_error(e))
+            raise Refused(http_error(e))
         raise
     with resp:
         length = getattr(resp, 'length', None)  # Content-Length, or None if it is not a number
@@ -854,7 +866,7 @@ def store(opener, item, wheel_dir, incoming, attempts, base):
             raise
         except (OSError, HTTPException) as e:
             if is_certificate_error(e):
-                raise Fatal(certificate_error(e))
+                raise Refused(certificate_error(e))
             if isinstance(e, OSError):
                 stop_on_full_disk(e)
             last = '%s: %s' % (type(e).__name__, e)
@@ -898,7 +910,7 @@ def main():
         try:
             newest = find_pip(opener, sources, attempts, base)
         except Fatal as e:
-            return {'ok': False, 'errors': ['pip: %s' % e]}
+            return {'ok': False, 'errors': ['pip: %s' % e], 'refused': isinstance(e, Refused)}
         report = {'install': [newest] if newest else []}
     else:
         with open(report_path, encoding='utf-8') as f:
@@ -910,6 +922,7 @@ def main():
 
     stored = {'present': [], 'cached': [], 'downloaded': []}
     archives = []
+    refused = True  # no error that another run could solve
     tries = attempts
     for item in items:  # an error for one file does not stop the others
         try:
@@ -919,13 +932,16 @@ def main():
                 archives.append(item['name'])
         except DiskFull as e:
             errors.append('%s: %s' % (item['name'], e))
+            refused = False
             break
         except Fatal as e:
             errors.append('%s: %s' % (item['name'], e))
+            refused = refused and isinstance(e, Refused)
             tries = min(SHORT_TRY, attempts)
         except Exception as e:
             errors.append('%s: %r' % (item['name'], e))
-    return dict(stored, ok=not errors, sources=archives, skipped=skipped, errors=errors)
+            refused = False
+    return dict(stored, ok=not errors, refused=bool(errors) and refused, sources=archives, skipped=skipped, errors=errors)
 
 
 try:
@@ -1345,7 +1361,7 @@ sys.exit(0 if result['ok'] else 1)
       raise Puppet::Error, resource.conflicting_file_error if resource.conflicting_file
 
       staging = incremental_staging(reason, expected, base_python)
-      remove_stale_builds(keep: staging && File.basename(staging))
+      remove_stale_builds(keep: staging && File.basename(staging), set_aside: true)
       dir = staging && upgrade_in_copy(staging, expected, base_python)
       unless dir
         require_space unless can_shrink?(active_inputs, expected)
@@ -1718,7 +1734,7 @@ sys.exit(0 if result['ok'] else 1)
     parent = File.dirname(venv_path)
     link = File.join(parent, "#{link_prefix}#{Process.pid}")
 
-    old_links.each { |f| remove_path(f) }
+    old_links.each { |f| remove_or_set_aside(f) }
     File.symlink(File.join(File.basename(builds_dir), File.basename(build_dir)), link)
     yield link if block_given?
     File.rename(link, venv_path) if File.symlink?(link)
@@ -1746,6 +1762,7 @@ sys.exit(0 if result['ok'] else 1)
     return [] unless resource[:atomic]
 
     builds = File.directory?(builds_dir) ? Dir.children(builds_dir) - [active_build] : []
+    builds = builds.reject { |f| f.start_with?(self.class::SET_ASIDE) }
     builds.map { |f| File.join(builds_dir, f) } + old_links
   end
 
@@ -1757,7 +1774,7 @@ sys.exit(0 if result['ok'] else 1)
     return if files.empty?
 
     Puppet.notice("Python venv #{venv_path}: removing the files of an interrupted run")
-    files.each { |f| remove_path(f) }
+    files.each { |f| remove_or_set_aside(f) }
   end
 
   # Exchange the names of a symlink and a directory in one step (Linux 3.15). Returns false
@@ -1828,12 +1845,14 @@ sys.exit(0 if result['ok'] else 1)
 
   # Remove every build except the active one (failed or interrupted builds, previous
   # builds). `keep` names one more build to keep: the copy of an incremental upgrade.
-  def remove_stale_builds(keep: nil)
+  # `set_aside`: try again to delete the files that an earlier run could not delete.
+  def remove_stale_builds(keep: nil, set_aside: false)
     return unless File.directory?(builds_dir)
 
     active = active_build
     Dir.children(builds_dir).each do |entry|
       next if entry == active || entry == keep
+      next if !set_aside && entry.start_with?(self.class::SET_ASIDE)
 
       begin
         remove_build(File.join(builds_dir, entry))
@@ -1850,7 +1869,19 @@ sys.exit(0 if result['ok'] else 1)
 
     trash = File.join(builds_dir, "trash-#{SecureRandom.hex(4)}")
     File.rename(dir, trash)
-    remove_path(trash)
+    remove_or_set_aside(trash)
+  end
+
+  # A file that cannot be deleted (for example a mount point in an old build) gets a name that is
+  # not a leftover: otherwise each run would report a change, and restart the services. The next
+  # rebuild tries again. Raises when the file cannot be renamed too.
+  def remove_or_set_aside(path)
+    remove_path(path)
+  rescue SystemCallError => e
+    FileUtils.mkdir_p(builds_dir)
+    aside = File.join(builds_dir, "#{self.class::SET_ASIDE}#{SecureRandom.hex(4)}")
+    File.rename(path, aside)
+    Puppet.warning("Python venv #{venv_path}: could not delete all files of an old build (#{e.message}). They are in #{aside}; the next rebuild tries again")
   end
 
   # Raises if anything cannot be removed (unlike rm_rf, which ignores errors).
@@ -2075,8 +2106,9 @@ sys.exit(0 if result['ok'] else 1)
     end
     return result if result['ok']
 
-    raise self.class::DownloadError, "Failed to download packages to #{wheel_dir}: #{format_errors(result)}; " \
-                                     'complete files are kept, and the download continues at the next run'
+    raise (result['refused'] ? self.class::RefusedError : self.class::DownloadError),
+          "Failed to download packages to #{wheel_dir}: #{format_errors(result)}; " \
+          'complete files are kept, and the download continues at the next run'
   end
 
   # Build a wheel from a source archive in wheel_dir, and store it there. To install a
@@ -2117,15 +2149,23 @@ sys.exit(0 if result['ok'] else 1)
       files.any? { |f| requirements_text(f).match?(%r{(\A|\s)--(hash|require-hashes)\b}) }
   end
 
-  # Before the index is used: renew a pip that downloads whole files to resolve
+  # Before the index is used: renew a pip that downloads whole files to resolve. When the index
+  # refuses it, continue with the old pip, as each later run gets the same answer. A network
+  # failure stops the run: the next one continues the small download of pip, and the old pip
+  # would download the large files without that.
   def use_resolver_pip(pip)
     wanted = self.class::RESOLVER_PIP
     return if pip_at_least?(pip, wanted)
 
-    renew_pip(pip)
+    refused = nil
+    begin
+      renew_pip(pip)
+    rescue self.class::RefusedError => e
+      refused = " (#{e.message})"
+    end
     return if pip_at_least?(pip, wanted)
 
-    Puppet.warning("Python venv #{venv_path}: no pip #{wanted} or newer for this python. To resolve a file that has no metadata " \
+    Puppet.warning("Python venv #{venv_path}: no pip #{wanted} or newer for this python#{refused}. To resolve a file that has no metadata " \
                    'on the index, pip downloads it completely, and that download does not continue after a network failure')
   end
 

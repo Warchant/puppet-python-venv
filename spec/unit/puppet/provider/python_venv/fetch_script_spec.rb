@@ -436,6 +436,7 @@ server.serve_forever()
     it 'does not read an index page again when it does not trust the server' do
       result = nil
       expect(sleeps { |shim| result = run_script('--pip', args: ['-i', tls_url], attempts: nil, shim: shim) }).to eq([])
+      expect(result['refused']).to be true
       expect(result['errors'].first).to match(%r{certificate verify failed.*set --cert in pip_args}i)
     end
   end
@@ -916,9 +917,45 @@ server.serve_forever()
       it "fails after #{count} requests on HTTP #{codes.join(', ')}" do
         codes.each do |code|
           control('status' => { 'simple/pip/' => code })
-          expect(find_pip['ok']).to be false
+          # refused: another run gets the same answer
+          expect(find_pip).to include('ok' => false, 'refused' => count == 1)
           expect([code, requests.size]).to eq([code, count])
         end
+      end
+    end
+
+    it 'is refused only when no index can have another answer at the next run' do
+      { [403, 401] => true, [403, 503] => false, [503, 403] => false, [404, 403] => true }.each do |(one, two), refused|
+        control('status' => { 'one/pip/' => one, 'two/pip/' => two })
+        expect([one, two, find_pip(args: ['--index-url', url('one'), '--extra-index-url', url('two')])['refused']]).to eq([one, two, refused])
+      end
+    end
+
+    it 'is refused also when the index has the page, but not the file' do
+      index_page({ '26.0' => '' })
+      control('status' => { pip_file('26.0') => 403 })
+      expect(find_pip).to include('ok' => false, 'refused' => true)
+      control('status' => { pip_file('26.0') => 503 })
+      expect(find_pip).to include('ok' => false, 'refused' => false)
+      control({})
+      expect(find_pip).to include('ok' => true, 'refused' => false)
+    end
+
+    context 'when `pip config list` fails' do
+      # Any request to an index fails the spec
+      let(:broken) { "import urllib.request\nurllib.request.OpenerDirector.open = lambda *a, **k: 1 / 0\nimport sys\n" }
+
+      { 'cannot start' => '/none', 'gives an error' => '/bin/false' }.each do |name, python|
+        it "does not take PyPI as the index, when pip #{name}" do
+          result = find_pip(args: [], shim: "#{broken}sys.executable = '#{python}'\n")
+          expect(result).to include('ok' => false, 'refused' => true)
+          expect(result['errors']).to match([%r{`pip config list` failed, so the index is not known; set --index-url in pip_args}])
+        end
+      end
+
+      it 'uses the --index-url of pip_args' do
+        index_page({ '26.0' => '' })
+        expect(find_pip(shim: "import sys\nsys.executable = '/none'\n")).to include('ok' => true, 'downloaded' => [pip_file('26.0')])
       end
     end
 

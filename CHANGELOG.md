@@ -58,6 +58,8 @@ All notable changes to this project will be documented in this file.
 - A `path` that is a mount point fails before anything is built or deleted, with an error that
   tells what to do. Before, the run deleted the files in it and then failed. The provider must
   replace the venv directory, so mount the file system one directory higher.
+- An old build that cannot be deleted does not fail each run any more. The provider writes a
+  warning, and the next rebuild tries again.
 - A `path` with a slash at the end, or with two slashes, is used in its shortest form.
 - On a full disk, the provider built the venv a second time. Now the run fails with the reason,
   and the unfinished build is deleted, so the device has its space back.

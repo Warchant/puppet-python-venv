@@ -465,6 +465,38 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
           expect(commands.none? { |c| c.include?('--report') }).to be true
         end
 
+        context 'when the download of the new pip fails' do
+          let(:fetch_result) { { 'ok' => false, 'refused' => refused, 'errors' => ['pip: a.example: the reason'] } }
+          let(:refused) { true }
+
+          it 'warns with the reason and continues with the old pip, when each run gets the same answer' do
+            original = method(:fetch)
+            allow(self).to receive(:fetch) { |cmd| cmd.include?('--pip') ? original.call(cmd) : output('{"ok": true}', 0) }
+            expect(Puppet).to receive(:warning).with(%r{no pip 25\.3 or newer for this python \(.*the reason.*\)\. To resolve}).once
+            expect { provider.create }.not_to raise_error
+            expect(commands.none? { |c| c.include?('--upgrade') }).to be true
+            expect(kind(steps.last)).to eq(:install)
+          end
+
+          context 'when the network fails' do
+            let(:refused) { false }
+
+            it 'fails, so the next run continues the download of pip' do
+              expect(Puppet).not_to receive(:warning)
+              expect { provider.create }.to raise_error(described_class::DownloadError, %r{the reason})
+              expect(commands.none? { |c| c.include?('--report') }).to be true
+            end
+          end
+
+          context 'when the old pip is too old for wheel_dir' do
+            let(:pip_version) { 'pip 22.1 from /somewhere (python 3.11)' }
+
+            it 'fails with the reason' do
+              expect { provider.create }.to raise_error(described_class::DownloadError, %r{the reason})
+            end
+          end
+        end
+
         it 'gives no warning when the new pip is new enough' do
           allow(self).to receive(:pip_version) { commands.include?(upgrade) ? 'pip 25.3 from /x' : 'pip 25.2 from /x' }
           expect(Puppet).not_to receive(:warning)
