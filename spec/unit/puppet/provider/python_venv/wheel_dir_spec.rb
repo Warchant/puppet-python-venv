@@ -78,9 +78,11 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     cmd.include?('--use-feature=fast-deps') ? :resolve_fast : :resolve
   end
 
-  # The commands of the requirements install, without venv creation, pip upgrade and sync
+  # The commands of the requirements install, without venv creation, pip upgrade, sync, and the
+  # checks of built wheels
   def steps
     commands.select { |c| c.include?('-r') || c[1] == 'wheel' || c.include?(described_class::FETCH_SCRIPT) }
+            .reject { |c| c.any? { |a| a.start_with?('--built', '--source=') } }
   end
 
   before(:each) do
@@ -310,6 +312,23 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(File.exist?(build_dir)).to be false
         expect(steps.last).to eq([pip, 'install', '-r', req_file, '--force-reinstall', '--cert=/etc/ca.pem', '--no-index', '--find-links', wheel_dir,
                                   '--find-links', built_dir])
+      end
+
+      it 'compares the wheel with its source before it is stored' do
+        built = File.join(build_dir, 'src-1.0-py3-none-any.whl')
+        check = [File.join(venv, 'bin', 'python'), '-I', '-c', described_class::FETCH_SCRIPT, built, "--source=#{File.join(wheel_dir, 'src-1.0.tar.gz')}", '/etc/ca.pem']
+        provider.create
+        expect(commands.count(check)).to eq(1)
+      end
+
+      it 'does not store a wheel that lost the content of a file' do
+        original = method(:fetch)
+        lost = { 'ok' => false, 'errors' => ['src/data.py is empty in the wheel, but not in the source archive'] }
+        allow(self).to receive(:fetch) { |cmd| (cmd.any? { |a| a.start_with?('--source=') }) ? output(JSON.generate(lost), 1) : original.call(cmd) }
+        expect { provider.create }.to raise_error(described_class::DownloadError, %r{Failed to build a wheel from src-1\.0\.tar\.gz: src/data\.py is empty in the wheel.*the next run builds again})
+        expect(File.exist?(built_dir) ? Dir.children(built_dir) : []).to be_empty
+        expect(File.exist?(build_dir)).to be false
+        expect(commands.last).to eq([pip, 'cache', 'remove', 'src-1.0-py3-none-any'])
       end
 
       context 'when a wheel was built before' do

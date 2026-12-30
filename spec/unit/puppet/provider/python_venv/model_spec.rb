@@ -122,7 +122,7 @@ module PythonVenvModel
       provider = Puppet::Type::Python_venv::ProviderPip
       return fail("Could not execute posix command: Permission denied - #{words.first}") if words.first.start_with?(dir) && !File.size?(words.first)
       return relocate(*words.last(3)) if script == provider::RELOCATE_SCRIPT
-      return verify(words[4], words[5]) if script == provider::VERIFY_SCRIPT
+      return verify(words[4], words[5], words[6]) if script == provider::VERIFY_SCRIPT
       return fetch(words[4], words[5]) if script == provider::FETCH_SCRIPT
 
       pip(File.dirname(words.first, 2), words)
@@ -183,23 +183,27 @@ module PythonVenvModel
       ok('{"ok": true}')
     end
 
-    def verify(_mode, target)
+    def verify(_mode, target, only = nil)
       packages = PythonVenvModel.packages(target)
-      # No RECORD has bin/activate, and the real check does not see it
-      ok = packages.values.none?(&:nil?) && (CORE - ['bin/activate']).all? { |f| File.size?(File.join(target, f)) }
+      packages = packages.slice(only) if only
+      ok = packages.values.none?(&:nil?) && File.size?(File.join(target, 'pyvenv.cfg')) && Dir.glob(File.join(target, 'bin', '*')).none? { |f| File.zero?(f) }
       ok(JSON.generate('ok' => ok, 'errors' => ok ? [] : ['damaged'], 'python' => '3.11', 'executable' => BASE_PYTHON,
                        'distributions' => packages.map { |n, v| "#{n}==#{v}" }.sort, 'files' => packages.size), ok ? 0 : 1)
     end
 
-    # One package is two files: a stop between them leaves a mix
+    # One package is two files: a stop between them leaves a mix. It also has a script.
     def install(target, name, version)
       ['a', 'b'].each { |part| File.write(File.join(target, 'site', "#{name}.#{part}"), "#{version}\n") }
+      File.write(File.join(target, 'bin', name), "run\n") unless name == 'pip'
     end
 
     def pip(target, words)
       installed = PythonVenvModel.packages(target)
-      return fail('pip is broken') if installed['pip'].nil?
-      return ok("pip #{installed['pip']} from x (python 3.11)") if words.last == '--version'
+      if words.last == '--version' # this needs only one file of pip
+        first = File.join(target, 'site', 'pip.a')
+        return File.size?(first) ? ok("pip #{File.read(first).strip} from x (python 3.11)") : fail('pip is broken')
+      end
+      return fail('ImportError: pip is broken') if installed['pip'].nil?
 
       force = words.include?('--force-reinstall')
       wanted = wanted_packages(words)
@@ -412,6 +416,8 @@ module PythonVenvModel
     end
     found = packages(path)
     return "mixed package files: #{found}" if found.value?(nil)
+    empty = found.keys.reject { |name| File.size?(File.join(path, 'bin', name)) }
+    return "empty scripts: #{empty}" if empty.any?
     found.reject { |name, _| name == 'pip' }
   rescue Errno::ENOENT => e
     "not usable: #{e.message}"
@@ -469,7 +475,11 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
                 { 'format' => 2, 'inputs' => inputs, 'interpreter' => { 'python' => '3.11', 'executable' => model::BASE_PYTHON, 'base_executable' => model::BASE_PYTHON },
                   'distributions' => (@declared.map { |n, v| "#{n}==#{v}" } + ["pip==#{@pip || model::BUNDLED_PIP}"]).sort }
               end
-      File.write(File.join(venv, '.requirements_state'), JSON.generate(state))
+      if kind == :no_marker # 0.1.3 was stopped before it wrote the marker
+        @blocked = 'no marker'
+      else
+        File.write(File.join(venv, '.requirements_state'), JSON.generate(state))
+      end
       File.delete(path('events'))
       @active = @declared.dup
       label("start #{kind}")
@@ -703,7 +713,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
 
   # Choice 0 of each list is the simplest one
   define_method(:random_walk) do |random|
-    start = { venv: [:none, :format2, :legacy][random.rand(3)], exchange: random.rand(4) != 3, pip: (model::OLD_PIP if random.rand(4) == 3),
+    start = { venv: [:none, :format2, :legacy, :no_marker][random.rand(4)], exchange: random.rand(4) != 3, pip: (model::OLD_PIP if random.rand(4) == 3),
               list: random.rand(2) == 1 }
     versions = ['1', '2', '3']
     steps = Array.new(random.rand(2..9)) do
@@ -763,6 +773,8 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       [{ venv: :format2, exchange: true }, [[:change, :bump, '2']] + ([[:run, 1]] * 14), ['start format2', 'failed bad network', 'continued in a copy']],
     'an old marker is upgraded in a copy' =>
       [{ venv: :legacy, exchange: true }, [[:change, :bump, '2'], [:run, :up]], ['start legacy', 'upgrade in a copy']],
+    'a venv without a marker stays until a new one is complete' =>
+      [{ venv: :no_marker, exchange: true }, [[:run, :down], [:run, 3], [:run, :down], [:run, :up]], ['start no_marker', 'failed down network', 'failed bad network', 'build from scratch']],
     'an old pip in the venv is upgraded in the copy' =>
       [{ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :down], [:run, :up]], ['failed down network', 'continued in a copy']],
     'a removed package needs a build from scratch' =>
@@ -790,6 +802,12 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       end
       expect(labels).to include('killed up network', 'ok up network', 'switched, then killed', *wanted)
     end
+  end
+
+  it 'a venv without a marker, with a new build that is killed at each point' do
+    walks = (1..400).lazy.map { |kill| expect_walk({ venv: :no_marker, exchange: true }, [[:run, :up, kill], [:run, :down], [:run, :up]]) }
+    labels = walks.take_while { |found| found.include?('killed up network') }.to_a.flatten
+    expect(labels).to include('failed down network', 'ok down network', 'build from scratch')
   end
 
   # The kill can leave the old directory next to the path, and the next run has a new version
@@ -881,7 +899,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     end
     puts "    #{count} walks from seed #{seed}: #{labels.sort_by { |_, n| -n }.map { |l, n| "#{l} #{n}" }.join(', ')}" if ENV['MODEL_WALKS']
     next if count < 400 && (ENV['MODEL_SEED'] || ENV['MODEL_WALKS'])
-    expect(labels.keys).to include('start format2', 'start legacy', 'ok up network', 'ok bad network', 'ok down network', 'failed bad network',
+    expect(labels.keys).to include('start format2', 'start legacy', 'start no_marker', 'ok up network', 'ok bad network', 'ok down network', 'failed bad network',
                                    'failed down network', 'killed up network', 'killed bad network', 'upgrade in a copy', 'continued in a copy',
                                    'build from scratch', 'finished without network', 'change bump', 'change add', 'change remove', 'damage',
                                    'failed full disk', 'refused', 'mount', 'unmount', 'set aside', 'ok nopip network', 'failed nopip network',

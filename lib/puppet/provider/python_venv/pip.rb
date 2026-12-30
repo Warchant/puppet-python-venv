@@ -113,6 +113,7 @@ def read_egg_info(path):
 
 def main():
     mode, venv = sys.argv[1], sys.argv[2]
+    only = sys.argv[3] if len(sys.argv) > 3 else None  # check the files of this distribution only
     errors = []
     dists = []
     legacy = []
@@ -140,6 +141,8 @@ def main():
     for root in roots:
         for entry in sorted(os.listdir(root)):
             path = os.path.join(root, entry)
+            if only and entry.split('-')[0].lower() != only:
+                continue
             if entry.endswith('.egg-info'):
                 try:
                     dist, targets = read_egg_info(path)
@@ -215,6 +218,18 @@ def main():
                 if actual != expected:
                     err('%s: %s mismatch' % (target, algo))
 
+    if only and not dists:
+        err('%s is not installed' % only)
+    # pip takes the hash of a script from the disk after it wrote it, so RECORD can have the hash of
+    # an empty file. No RECORD has the activate scripts.
+    bindir = os.path.join(prefix, 'bin')
+    for name in sorted(os.listdir(bindir)):
+        path = os.path.join(bindir, name)
+        if name.startswith('.') or not os.path.isfile(path) or os.path.getsize(path):
+            continue
+        if not any(e.startswith(path + ': ') for e in errors):
+            err('%s: empty file' % path)
+
     return {
         'ok': not errors,
         'mode': mode,
@@ -253,6 +268,9 @@ def replace_file(path, data):
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+    with open(tmp, 'rb') as f:  # RECORD gets the hash of what is on the disk, so compare it here
+        if f.read() != data:
+            raise OSError('%s does not have the data that was written to it' % tmp)
     shutil.copymode(path, tmp)
     os.replace(tmp, path)
 
@@ -732,6 +750,27 @@ def archive_error(path, name):
         return 'not a complete archive: %r' % (e,)
 
 
+def lost_file(wheel, source):
+    """None, or the problem when a file is empty in the wheel, but not in its source archive.
+    The wheel has the hash of the empty file, so no later check can find it."""
+    with zipfile.ZipFile(wheel) as z:
+        empty = [i.filename for i in z.infolist() if i.file_size == 0 and not i.filename.endswith('/')]
+    if not empty:
+        return None
+    if source.endswith('.zip'):
+        with zipfile.ZipFile(source) as z:
+            sizes = [('/' + i.filename, i.file_size) for i in z.infolist()]
+    else:
+        with tarfile.open(source) as t:
+            sizes = [('/' + m.name, m.size) for m in t if m.isfile()]
+    for name in empty:
+        path = '/' + re.sub(r'^[^/]+\.data/[^/]+/', '', name)
+        same = [size for member, size in sizes if member.endswith(path)]
+        if same and 0 not in same:
+            return '%s is empty in the wheel, but not in the source archive' % name
+    return None
+
+
 def check(path, item):
     """None when the file is the one that the report names."""
     if item['digest']:
@@ -904,6 +943,9 @@ def main():
     if report_path == '--built':
         wheels = [n for n in sorted(os.listdir(wheel_dir)) if n.endswith('.whl')]
         return {'ok': True, 'damaged': [n for n in wheels if archive_error(os.path.join(wheel_dir, n), n)]}
+    if report_path.startswith('--source='):  # `wheel_dir` is one wheel here
+        problem = archive_error(wheel_dir, wheel_dir) or lost_file(wheel_dir, report_path.partition('=')[2])
+        return {'ok': not problem, 'errors': [problem] if problem else []}
     attempts, base = (int(sys.argv[4]), float(sys.argv[5])) if len(sys.argv) > 4 else (MAX_ATTEMPTS, 1.0)
 
     sources = pip_sources()
@@ -1145,8 +1187,9 @@ sys.exit(0 if result['ok'] else 1)
   end
 
   # Run the RECORD verifier with the venv interpreter. Never raises; returns a Hash with 'ok'.
-  def run_verifier(mode)
-    output = execute([python_venv_path, '-I', '-c', self.class::VERIFY_SCRIPT, mode, venv_dir],
+  # `only`: check the files of this distribution, and not those of the others
+  def run_verifier(mode, only = nil)
+    output = execute([python_venv_path, '-I', '-c', self.class::VERIFY_SCRIPT, mode, venv_dir, *only],
                      failonfail: false, combine: false)
     result = begin
       JSON.parse(output.to_s)
@@ -1513,12 +1556,12 @@ sys.exit(0 if result['ok'] else 1)
   # interrupted copy is never used (it is removed as a stale build).
   def prepare_staging(staging)
     if File.directory?(staging)
-      if pip_version(copy_pip(staging))
+      problem = kept_copy_problem(staging)
+      if problem.nil?
         Puppet.info("Python venv #{venv_path}: continuing the upgrade in #{staging}")
         return true
       end
-      # A run was killed while pip replaced itself. No later step can repair that.
-      Puppet.notice("Python venv #{venv_path}: pip in #{staging} does not work, making a new copy")
+      Puppet.notice("Python venv #{venv_path}: cannot continue in #{staging} (#{problem}), making a new copy")
       remove_build(staging)
     end
 
@@ -1551,6 +1594,20 @@ sys.exit(0 if result['ok'] else 1)
       remove_failed_copy(tmp)
       false
     end
+  end
+
+  # Why no pip step can work in a copy that an earlier run left, or nil. A run was killed while pip
+  # replaced itself, or the disk lost a file of pip. A pip that starts can still fail before an
+  # install, and only an install counts as an attempt, so without this check each run would fail.
+  # Not a check of all packages: a stopped install leaves a mix, and the next one repairs it.
+  def kept_copy_problem(staging)
+    return 'pip does not work' unless pip_version(copy_pip(staging))
+
+    @build_dir = staging
+    result = run_verifier('hash', 'pip')
+    result['ok'] ? nil : format_errors(result)
+  ensure
+    @build_dir = nil
   end
 
   # What differs between the active venv and its commit marker, or nil. A copy would keep a
@@ -2150,6 +2207,12 @@ sys.exit(0 if result['ok'] else 1)
 
     built = File.join(tmp, wheel)
     File.chmod(0o644, built)
+    result = run_fetch(built, "--source=#{File.join(wheel_dir, source)}")
+    unless result['ok']
+      # pip has this wheel in its cache too, and would install it in the next run without a build
+      execute(pip + ['cache', 'remove', wheel.delete_suffix('.whl')], failonfail: false, combine: true)
+      raise self.class::DownloadError, "Failed to build a wheel from #{source}: #{format_errors(result)}; the source archive is kept, and the next run builds again"
+    end
     File.open(built, File::RDONLY, &:fsync)
     FileUtils.mkdir_p(built_wheels_dir)
     File.rename(built, File.join(built_wheels_dir, wheel))

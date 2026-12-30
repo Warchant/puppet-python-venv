@@ -830,6 +830,58 @@ server.serve_forever()
     end
   end
 
+  describe '--source: a wheel that was built from a source archive' do
+    # Both arguments: {path => content}
+    def problem(source, wheel, type: 'tar.gz')
+      archive = File.join(tmpdir, "pkg-1.0.#{type}")
+      built = File.join(tmpdir, 'pkg-1.0-py3-none-any.whl')
+      code = <<~PYTHON
+        import io, json, sys, tarfile, zipfile
+        source, wheel = json.loads(sys.argv[3])
+        with zipfile.ZipFile(sys.argv[2], 'w') as z:
+            [z.writestr(n, c) for n, c in wheel.items()]
+        if sys.argv[1].endswith('.zip'):
+            with zipfile.ZipFile(sys.argv[1], 'w') as z:
+                [z.writestr('pkg-1.0/' + n, c) for n, c in source.items()]
+        else:
+            with tarfile.open(sys.argv[1], 'w:gz') as t:
+                for n, c in source.items():
+                    info = tarfile.TarInfo('pkg-1.0/' + n)
+                    info.size = len(c)
+                    t.addfile(info, io.BytesIO(c.encode()))
+      PYTHON
+      raise 'no archives' unless system(python3, '-c', code, archive, built, JSON.generate([source, wheel]))
+      out, = Open3.capture3({ 'PYTHON_VENV_SOURCES' => '[]' }, python3, '-I', '-c', script, built, "--source=#{archive}", '')
+      JSON.parse(out)
+    end
+
+    ['tar.gz', 'zip'].each do |type|
+      it "finds a file that is empty only in the wheel (#{type})" do
+        result = problem({ 'src/pkg/data.py' => 'X = 1', 'setup.py' => 's' }, { 'pkg/data.py' => '' }, type: type)
+        expect(result).to include('ok' => false, 'errors' => ['pkg/data.py is empty in the wheel, but not in the source archive'])
+      end
+    end
+
+    it 'finds an empty script' do
+      expect(problem({ 'bin/run' => 'echo' }, { 'pkg-1.0.data/scripts/run' => '' })['errors']).to eq(['pkg-1.0.data/scripts/run is empty in the wheel, but not in the source archive'])
+    end
+
+    it 'accepts a file that is empty in the source, or that the build made' do
+      expect(problem({ 'pkg/__init__.py' => '', 'pkg/data.py' => 'X = 1' }, { 'pkg/__init__.py' => '', 'pkg/data.py' => 'X = 1', 'pkg/made.py' => '' })).to include('ok' => true, 'errors' => [])
+    end
+
+    it 'does not take a file with a similar name or in another directory' do
+      expect(problem({ 'mypkg/__init__.py' => 'X = 1', 'pkg/__init__.py' => '' }, { 'pkg/__init__.py' => '' })['ok']).to be true
+      expect(problem({ 'other/__init__.py' => 'X = 1' }, { 'pkg/__init__.py' => '' })['ok']).to be true
+    end
+
+    it 'finds a wheel that is not complete' do
+      File.binwrite(File.join(tmpdir, 'x.whl'), '')
+      out, = Open3.capture3({ 'PYTHON_VENV_SOURCES' => '[]' }, python3, '-I', '-c', script, File.join(tmpdir, 'x.whl'), '--source=/none.tar.gz', '')
+      expect(JSON.parse(out)).to include('ok' => false, 'errors' => [%r{not a complete archive}])
+    end
+  end
+
   describe '--built: the wheels that were built here' do
     it 'names the damaged ones, and changes nothing' do
       make_wheel(File.join(wheel_dir, 'good-1.0-py3-none-any.whl'))
