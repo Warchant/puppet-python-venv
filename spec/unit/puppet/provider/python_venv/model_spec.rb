@@ -122,7 +122,7 @@ module PythonVenvModel
       provider = Puppet::Type::Python_venv::ProviderPip
       return fail("Could not execute posix command: Permission denied - #{words.first}") if words.first.start_with?(dir) && !File.size?(words.first)
       return relocate(*words.last(3)) if script == provider::RELOCATE_SCRIPT
-      return verify(words[4], words[5]) if script == provider::VERIFY_SCRIPT
+      return verify(words[4], words[5], words[6]) if script == provider::VERIFY_SCRIPT
       return fetch(words[4], words[5]) if script == provider::FETCH_SCRIPT
 
       pip(File.dirname(words.first, 2), words)
@@ -183,23 +183,27 @@ module PythonVenvModel
       ok('{"ok": true}')
     end
 
-    def verify(_mode, target)
+    def verify(_mode, target, only = nil)
       packages = PythonVenvModel.packages(target)
-      # No RECORD has bin/activate, and the real check does not see it
-      ok = packages.values.none?(&:nil?) && (CORE - ['bin/activate']).all? { |f| File.size?(File.join(target, f)) }
+      packages = packages.slice(only) if only
+      ok = packages.values.none?(&:nil?) && File.size?(File.join(target, 'pyvenv.cfg')) && Dir.glob(File.join(target, 'bin', '*')).none? { |f| File.zero?(f) }
       ok(JSON.generate('ok' => ok, 'errors' => ok ? [] : ['damaged'], 'python' => '3.11', 'executable' => BASE_PYTHON,
                        'distributions' => packages.map { |n, v| "#{n}==#{v}" }.sort, 'files' => packages.size), ok ? 0 : 1)
     end
 
-    # One package is two files: a stop between them leaves a mix
+    # One package is two files: a stop between them leaves a mix. It also has a script.
     def install(target, name, version)
       ['a', 'b'].each { |part| File.write(File.join(target, 'site', "#{name}.#{part}"), "#{version}\n") }
+      File.write(File.join(target, 'bin', name), "run\n") unless name == 'pip'
     end
 
     def pip(target, words)
       installed = PythonVenvModel.packages(target)
-      return fail('pip is broken') if installed['pip'].nil?
-      return ok("pip #{installed['pip']} from x (python 3.11)") if words.last == '--version'
+      if words.last == '--version' # this needs only one file of pip
+        first = File.join(target, 'site', 'pip.a')
+        return File.size?(first) ? ok("pip #{File.read(first).strip} from x (python 3.11)") : fail('pip is broken')
+      end
+      return fail('ImportError: pip is broken') if installed['pip'].nil?
 
       force = words.include?('--force-reinstall')
       wanted = wanted_packages(words)
@@ -412,6 +416,8 @@ module PythonVenvModel
     end
     found = packages(path)
     return "mixed package files: #{found}" if found.value?(nil)
+    empty = found.keys.reject { |name| File.size?(File.join(path, 'bin', name)) }
+    return "empty scripts: #{empty}" if empty.any?
     found.reject { |name, _| name == 'pip' }
   rescue Errno::ENOENT => e
     "not usable: #{e.message}"

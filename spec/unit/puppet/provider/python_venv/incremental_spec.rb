@@ -236,6 +236,20 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(File.exist?(File.join(builds, staging_name, '.requirements_state'))).to be false
       end
 
+      # Such a pip starts, but fails before an install. Only an install counts as an attempt.
+      it 'makes a new copy when a file of pip in the kept copy is damaged' do
+        expect { provider.sync_requirements }.to raise_error(Puppet::Error)
+        allow(provider).to receive(:run_verifier).with('hash', 'pip').and_return('ok' => false, 'errors' => ['pip/_vendor/x.py: size 0, expected 9'])
+        allow(Puppet).to receive(:notice)
+        expect(Puppet).to receive(:notice).with(%r{cannot continue in #{builds}/#{staging_name} \(pip/_vendor/x\.py: size 0, expected 9\), making a new copy}).once
+        stub_execute
+        commands.clear
+        next_run
+        expect(commands.count { |c| c.first == 'cp' }).to eq(1)
+        expect(from_scratch?).to be false
+        expect(active).to match(%r{\Aincremental-})
+      end
+
       it 'continues in the copy at the next run, without a new copy' do
         expect { provider.sync_requirements }.to raise_error(Puppet::Error)
         staging = staging_name

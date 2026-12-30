@@ -50,8 +50,8 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
     dist_info
   end
 
-  def verify(mode, python: venv_python, path: venv)
-    out, err, status = Open3.capture3(python, '-I', '-c', script, mode, path)
+  def verify(mode, *only, python: venv_python, path: venv)
+    out, err, status = Open3.capture3(python, '-I', '-c', script, mode, path, *only)
     result = JSON.parse(out)
     result['exitstatus'] = status.exitstatus
     result['stderr'] = err
@@ -309,6 +309,64 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
   end
 
   # Installed by `setup.py install`: no RECORD, thus no hashes and no sizes
+  # pip takes the hash of a script from the disk after it wrote it, so RECORD can have the hash of
+  # an empty file. No RECORD has the activate scripts.
+  describe 'an empty file in bin/' do
+    before(:each) do
+      add_dist('tool', '1.0', { '../../../bin/tool' => "#!/bin/sh\n", 'tool/__init__.py' => '', 'tool.data/empty' => '' })
+    end
+
+    ['size', 'hash'].each do |mode|
+      it "is a failure, also when it is empty in RECORD (#{mode})" do
+        expect_ok(verify(mode))
+        add_dist('tool', '1.0', { '../../../bin/tool' => '' })
+        expect_failure(verify(mode), %r{\A#{Regexp.escape(File.realpath(venv))}/bin/tool: empty file\z})
+      end
+
+      ['activate', 'activate.csh', 'activate.fish', 'Activate.ps1'].each do |name|
+        it "is a failure for #{name} (#{mode})" do
+          File.truncate(File.join(venv, 'bin', name), 0)
+          expect_failure(verify(mode), %r{/bin/#{Regexp.escape(name)}: empty file\z})
+        end
+      end
+    end
+
+    it 'gives one error when RECORD has another size' do
+      File.truncate(File.join(venv, 'bin', 'tool'), 0)
+      expect_failure(verify('hash'), %r{/bin/tool: size 0, expected 10\z})
+    end
+
+    it 'is not a failure for a hidden file or a directory' do
+      File.write(File.join(venv, 'bin', '.lock'), '')
+      FileUtils.mkdir_p(File.join(venv, 'bin', 'empty'))
+      expect_ok(verify('hash'))
+    end
+  end
+
+  describe 'the check of one distribution' do
+    before(:each) do
+      add_dist('pip', '26.3', { 'pip/__init__.py' => "X = 1\n" })
+      add_dist('pip-tools', '7.0', { 'piptools/__init__.py' => "Y = 1\n" })
+    end
+
+    it 'does not look at the files of the others' do
+      File.write(File.join(site_packages, 'piptools', '__init__.py'), '')
+      expect(verify('hash')['ok']).to be false
+      expect_ok(verify('hash', 'pip'))
+      expect(verify('hash', 'pip')['distributions']).to eq(['pip==26.3'])
+    end
+
+    it 'finds a damaged file of that one' do
+      File.write(File.join(site_packages, 'pip', '__init__.py'), '')
+      expect_failure(verify('hash', 'pip'), %r{pip/__init__\.py: size 0, expected 6})
+    end
+
+    it 'is a failure when it is not installed' do
+      FileUtils.rm_rf(File.join(site_packages, 'pip-26.3.dist-info'))
+      expect_failure(verify('hash', 'pip'), %r{\Apip is not installed\z})
+    end
+  end
+
   describe 'egg-info distributions' do
     def add_egg_info(files, listed: files.keys, pkg_info: "Metadata-Version: 1.0\nName: Old_Pkg\nVersion: 1.0\n")
       egg_info = File.join(site_packages, 'Old_Pkg-1.0-py3.10.egg-info')

@@ -18,6 +18,19 @@ module PythonShims
     PYTHON
   end
 
+  # A disk that loses the content of each file whose path matches, without an error
+  def self.lossy_disk(pattern)
+    <<~PYTHON
+      import os, re
+      _fsync = os.fsync
+      def fsync(fd):
+          _fsync(fd)
+          if re.search(#{pattern.inspect}, os.readlink('/proc/self/fd/%d' % fd)):
+              os.ftruncate(fd, 0)
+      os.fsync = fsync
+    PYTHON
+  end
+
   # Records the seconds of each sleep, and does not sleep
   def self.sleep(trace)
     <<~PYTHON

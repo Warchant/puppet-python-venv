@@ -24,13 +24,6 @@ import subprocess, sys, tarfile, tempfile, threading, zipfile
 HERE = os.path.dirname(os.path.realpath(__file__))
 MODULE = os.path.dirname(os.path.dirname(HERE))
 NAMES = ['app', 'lib', 'srconly']
-# Broken rules that the module has now: (rule, path of the empty file, reason)
-KNOWN = [
-    ('SUCCESS', r'/bin/\w+-run(\.relocate\.tmp)?$', 'pip takes the hash of a script from the disk, so RECORD has the hash of the empty script'),
-    ('SUCCESS', r'/bin/(activate\.(csh|fish)|Activate\.ps1)(\.relocate\.tmp)?$', 'no RECORD has these files, and sh does not use them'),
-    ('SUCCESS', r'/tmp/pip-[^/]+/srconly/', 'the source was empty when pip built the wheel, so the wheel has the hash of the empty file'),
-    ('CONVERGES', r'/incremental-\w+\.copying/lib/[^/]+/site-packages/pip/', 'pip in the copy does not work, and only an install counts as an attempt'),
-]
 
 
 class Broken(Exception):
@@ -316,12 +309,7 @@ def main():
                 lab.clean_runs(declared)
                 results['%s, exit code %d' % (fault, code)] += 1
             except Broken as e:
-                rule = str(e).split(':')[0]
-                reasons = [reason for r, path, reason in KNOWN if r == rule and re.search(path, lost)]
-                if reasons:
-                    results['known, %s: %s' % (rule, reasons[0])] += 1
-                    continue
-                results['BROKEN %s' % rule] += 1
+                results['BROKEN %s' % str(e).split(':')[0]] += 1
                 faults.append(e)
                 print('BROKEN %s, %s at write %d (%s)\n  %s\n  %s\n  %s' % (scenario, fault, write, kind, e, lost, '\n  '.join(log.splitlines()[-4:])[:1500]), flush=True)
                 if not args.keep_going:

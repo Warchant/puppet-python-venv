@@ -63,6 +63,10 @@ All notable changes to this project will be documented in this file.
 - An empty list of requirements on a damaged disk does not count as a success any more. pip
   installs nothing for it, so a venv without packages could replace the working one.
 - A wheel in `.built/` that is damaged does not stop each run. It is deleted, and built again.
+  A new wheel is not stored when a file in it is empty, but not empty in the source archive.
+- An empty file in `bin/` is a failed check. Before, an empty script could count as correct, as
+  pip takes its hash from the disk.
+- A damaged pip in the copy for an upgrade does not stop each run. The provider makes a new copy.
 - A `path` with a slash at the end, or with two slashes, is used in its shortest form.
 - On a full disk, the provider built the venv a second time. Now the run fails with the reason,
   and the unfinished build is deleted, so the device has its space back. This also applies when
