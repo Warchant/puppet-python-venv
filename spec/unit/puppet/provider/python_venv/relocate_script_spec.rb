@@ -70,6 +70,8 @@ describe 'python_venv pip provider RELOCATE_SCRIPT' do
   # RECORD gets the hash of a changed file from the disk, so an empty file would count as correct
   ['bin/tool', 'bin/activate.csh', 'pyvenv.cfg', 'dist-info/RECORD'].each do |name|
     it "fails when the new content of #{name} does not get to the disk" do
+      # Only Python 3.11 and newer write the path of the venv in pyvenv.cfg
+      File.write(File.join(new, 'pyvenv.cfg'), "command = python3 -m venv #{old}\n", mode: 'a')
       path = Dir.glob(File.join(new, '**', name)).first || File.join(site_packages(new), 'tools-1.0.dist-info', 'RECORD')
       before = File.binread(path)
       result = run_script(PythonShims.lossy_disk("#{name}\\.relocate\\.tmp$") + provider_class::RELOCATE_SCRIPT, new, old, new)

@@ -514,6 +514,31 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(File.readlink(venv)).to end_with(build_dirs.first)
     end
 
+    # Version 0.1.3 leaves such a directory when it is stopped in an install. The application can
+    # work with it, and without a network there is nothing that can replace it.
+    { 'all files' => nil, 'no pip' => 'bin/pip', 'no pyvenv.cfg' => 'pyvenv.cfg' }.each do |name, missing|
+      it "keeps a venv without a commit marker, with #{name}, until a new one is complete" do
+        make_venv(venv)
+        File.write(File.join(venv, 'package.py'), 'VERSION = 1')
+        File.delete(File.join(venv, missing)) if missing
+        files = -> { Dir.glob(File.join(venv, '**', '*'), File::FNM_DOTMATCH).sort.map { |f| [f, File.file?(f) && File.binread(f)] } }
+        before = files.call
+        run = -> { provider.exists? ? provider.sync_requirements : provider.create }
+
+        stub_execute(fail_on: ->(cmd) { cmd.include?('-r') })
+        2.times do
+          expect { run.call }.to raise_error(Puppet::Error, %r{Failed to install requirements})
+          expect(files.call).to eq(before)
+          expect(build_dirs).to be_empty
+        end
+
+        stub_execute
+        run.call
+        expect(File.symlink?(venv)).to be true
+        expect(File.exist?(File.join(venv, 'package.py'))).to be false
+      end
+    end
+
     it 'removes leftovers of interrupted builds' do
       FileUtils.mkdir_p(File.join(builds, 'interrupted'))
       provider.create
