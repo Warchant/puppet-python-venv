@@ -14,7 +14,9 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   let(:pip) { File.join(venv, 'bin', 'pip') }
   let(:pip_args) { ['--index-url', 'https://mirror.example/simple', '--timeout', '30'] }
   # pip_args for a call that uses wheel_dir only: no index of pip_args is left
-  let(:local_args) { ['--timeout', '30', '--no-index', '--find-links', wheel_dir] }
+  let(:local_args) { ['--timeout', '30', '--no-index', '--find-links', wheel_dir, *only_wheels] }
+  # pip must not build a package itself: nothing would check the result
+  let(:only_wheels) { ['--only-binary', ':all:'] }
   let(:resource_params) do
     { path: venv, python_executable: '/usr/bin/python3', requirements_files: [req_file], pip_args: pip_args, wheel_dir: wheel_dir,
       atomic: false }
@@ -30,6 +32,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
   # What the stubbed commands answer
   let(:pip_version) { 'pip 26.3 from /somewhere (python 3.11)' }
   let(:in_wheel_dir) { false } # can pip resolve from wheel_dir only?
+  let(:with_sources) { false } # can it, when it may take source archives too?
   let(:fast_deps_known) { true } # does this pip know --use-feature=fast-deps?
   let(:index_ok) { true }
   let(:fetch_result) { { 'ok' => true, 'present' => [], 'downloaded' => ['six-1.16.0-py2.py3-none-any.whl'], 'errors' => [] } }
@@ -49,6 +52,10 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     return build(cmd) if cmd[1] == 'wheel'
     return output('', 0) unless cmd.include?('--dry-run')
     return output('', in_wheel_dir ? 0 : 1) unless cmd.include?('--report')
+    if kind(cmd) == :resolve_sources
+      File.write(report, '{"install": []}') if with_sources
+      return output('', with_sources ? 0 : 1)
+    end
 
     if cmd.include?('--use-feature=fast-deps') && !fast_deps_known
       return output("pip install: error: option --use-feature: invalid choice: 'fast-deps' (choose from 'truststore')", 2)
@@ -74,6 +81,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
     return :fetch if cmd.include?(described_class::FETCH_SCRIPT)
     return :install unless cmd.include?('--dry-run')
     return :resolve_offline unless cmd.include?('--report')
+    return :resolve_sources if cmd.include?('--no-index') && cmd.last == report
 
     cmd.include?('--use-feature=fast-deps') ? :resolve_fast : :resolve
   end
@@ -269,7 +277,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
 
       it 'installs from wheel_dir only' do
         provider.create
-        expect(steps.last).to eq([pip, 'install', '-r', req_file, '--pre', '--no-index', '--find-links', wheel_dir])
+        expect(steps.last).to eq([pip, 'install', '-r', req_file, '--pre', '--no-index', '--find-links', wheel_dir, *only_wheels])
       end
     end
 
@@ -311,7 +319,52 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         expect(File.exist?(File.join(wheel_dir, 'src-1.0-py3-none-any.whl'))).to be false
         expect(File.exist?(build_dir)).to be false
         expect(steps.last).to eq([pip, 'install', '-r', req_file, '--force-reinstall', '--cert=/etc/ca.pem', '--no-index', '--find-links', wheel_dir,
-                                  '--find-links', built_dir])
+                                  '--find-links', built_dir, *only_wheels])
+      end
+
+      # A run can stop after the download and before the build. Or the user put the archive there.
+      context 'when the source archive is in wheel_dir already, and has no wheel' do
+        let(:with_sources) { true }
+        let(:archive) { 'src-1.0.tar.gz' }
+
+        before(:each) { File.write(File.join(wheel_dir, archive), 'source') }
+
+        it 'builds and checks the wheel without the index to resolve, then installs only the wheel' do
+          provider.create
+          expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_sources, :fetch, :build, :install])
+          expect(steps[1]).to eq([pip, 'install', '--dry-run', '--quiet', '-r', req_file, '--force-reinstall', '--cert=/etc/ca.pem',
+                                  '--no-index', '--find-links', wheel_dir, '--report', report])
+          expect(commands.count { |c| c.include?("--source=#{File.join(wheel_dir, archive)}") }).to eq(1)
+          expect(steps.last.last(2)).to eq(only_wheels)
+          expect(File.exist?(report)).to be false
+        end
+
+        context 'when another file is missing too' do
+          let(:with_sources) { false }
+
+          it 'resolves with the index' do
+            provider.create
+            expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_sources, :resolve_fast, :fetch, :build, :install])
+          end
+        end
+
+        it 'does not build when a requirements file has hashes' do
+          File.write(req_file, "src==1.0 --hash=sha256:#{'a' * 64}\n")
+          provider.create
+          expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_fast, :fetch, :install])
+          expect(steps.none? { |c| c.include?('--only-binary') }).to be true
+        end
+      end
+
+      # The names of the two files can have different separators
+      [['src-1.0.tar.gz', 'src-1.0-py3-none-any.whl'], ['My.Src-1.0.zip', 'my_src-1.0-cp311-cp311-linux_aarch64.whl']].each do |archive, wheel|
+        it "does not look for a build of #{archive} when #{wheel} is there" do
+          FileUtils.mkdir_p(built_dir)
+          File.write(File.join(wheel_dir, archive), 'source')
+          File.write(File.join(built_dir, wheel), 'wheel')
+          provider.create
+          expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :resolve_fast, :fetch, :build, :install])
+        end
       end
 
       it 'compares the wheel with its source before it is stored' do
@@ -694,7 +747,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
 
         it "installs with #{kept.inspect} and wheel_dir as the only source" do
           provider.create
-          expected = [*kept, '--no-index', '--find-links', wheel_dir]
+          expected = [*kept, '--no-index', '--find-links', wheel_dir, *only_wheels]
           expect(steps.find { |c| kind(c) == :install }[4..]).to eq(expected)
           expect(steps.find { |c| kind(c) == :resolve_offline }[6..]).to eq(expected)
         end
@@ -703,6 +756,18 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
           provider.create
           expect(steps.find { |c| kind(c) == :resolve_fast }[6..]).to eq([*args, '--find-links', wheel_dir, '--report', report, '--use-feature=fast-deps'])
         end
+      end
+    end
+  end
+
+  # The user does not want a wheel for this package, and wheel_dir can have one for another venv
+  [['--no-binary', 'six'], ['--no-binary=six']].each do |args|
+    context "with #{args.inspect} in pip_args" do
+      let(:pip_args) { args }
+
+      it 'does not limit pip to wheels' do
+        provider.create
+        expect(steps.last).to eq([pip, 'install', '-r', req_file, *args, '--no-index', '--find-links', wheel_dir])
       end
     end
   end
