@@ -60,6 +60,9 @@ All notable changes to this project will be documented in this file.
   replace the venv directory, so mount the file system one directory higher.
 - An old build that cannot be deleted does not fail each run any more. The provider writes a
   warning, and the next rebuild tries again.
+- An empty list of requirements on a damaged disk does not count as a success any more. pip
+  installs nothing for it, so a venv without packages could replace the working one.
+- A wheel in `.built/` that is damaged does not stop each run. It is deleted, and built again.
 - A `path` with a slash at the end, or with two slashes, is used in its shortest form.
 - On a full disk, the provider built the venv a second time. Now the run fails with the reason,
   and the unfinished build is deleted, so the device has its space back. This also applies when

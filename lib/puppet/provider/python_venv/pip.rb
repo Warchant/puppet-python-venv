@@ -901,6 +901,9 @@ def remove_stale_parts(incoming):
 
 def main():
     wheel_dir, report_path = sys.argv[1], sys.argv[2]
+    if report_path == '--built':
+        wheels = [n for n in sorted(os.listdir(wheel_dir)) if n.endswith('.whl')]
+        return {'ok': True, 'damaged': [n for n in wheels if archive_error(os.path.join(wheel_dir, n), n)]}
     attempts, base = (int(sys.argv[4]), float(sys.argv[5])) if len(sys.argv) > 4 else (MAX_ATTEMPTS, 1.0)
 
     sources = pip_sources()
@@ -1975,7 +1978,7 @@ sys.exit(0 if result['ok'] else 1)
     files_to_install = resource[:requirements_files].dup
 
     unless resource[:requirements].empty?
-      File.write(individual_requirements_file, resource[:requirements].join("\n") + "\n")
+      write_file_durably(individual_requirements_file, resource[:requirements].join("\n") + "\n")
       files_to_install << individual_requirements_file
     end
 
@@ -2077,6 +2080,7 @@ sys.exit(0 if result['ok'] else 1)
   def fill_wheel_dir(targets, pip, hashes:)
     wheel_dir = resource[:wheel_dir]
     resolve = pip + ['install', '--dry-run', '--quiet'] + targets
+    remove_damaged_wheels unless hashes
 
     if command_ok?(resolve + install_pip_args(hashes: hashes))
       Puppet.debug("Python venv #{venv_path}: all packages are in #{wheel_dir}")
@@ -2097,6 +2101,17 @@ sys.exit(0 if result['ok'] else 1)
     return if hashes
 
     Array(result['sources']).each { |source| build_wheel(source, pip) }
+  end
+
+  # There is no hash for a wheel that was built here, and pip prefers it to the source archive. So
+  # a damaged one would stop each later run. Without it, the wheel is built again.
+  def remove_damaged_wheels
+    return unless File.directory?(built_wheels_dir) && Dir.children(built_wheels_dir).any?
+
+    Array(run_fetch(built_wheels_dir, '--built')['damaged']).each do |wheel|
+      Puppet.warning("Python venv #{venv_path}: #{wheel} in #{built_wheels_dir} is damaged. It is deleted, and built again")
+      File.delete(File.join(built_wheels_dir, wheel))
+    end
   end
 
   # Run the fetch step for a pip report, or for --pip. It creates wheel_dir when necessary.
@@ -2306,7 +2321,8 @@ sys.exit(0 if result['ok'] else 1)
     Puppet.debug("Saved requirements state: #{state.inspect}")
   end
 
-  # Write to a temp file, fsync it, rename over the target, fsync the directory
+  # Write to a temp file, fsync it, rename over the target, fsync the directory. Raises when the
+  # file does not have the content: pip takes an empty list of requirements as a success.
   def write_file_durably(path, content)
     tmp = "#{path}.tmp.#{Process.pid}"
     File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, 0o644) do |f|
@@ -2314,6 +2330,8 @@ sys.exit(0 if result['ok'] else 1)
       f.flush
       f.fsync
     end
+    raise Puppet::Error, "#{path} does not have the text that was written to it" unless File.binread(tmp) == content.b
+
     File.rename(tmp, path)
     fsync_dir(File.dirname(path))
   ensure

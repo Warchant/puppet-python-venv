@@ -312,6 +312,43 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
                                   '--find-links', built_dir])
       end
 
+      context 'when a wheel was built before' do
+        let(:in_wheel_dir) { true }
+        let(:damaged) { [] }
+
+        before(:each) do
+          FileUtils.mkdir_p(built_dir)
+          ['src-1.0-py3-none-any.whl', 'other-1.0-py3-none-any.whl'].each { |f| File.write(File.join(built_dir, f), '') }
+          original = method(:fetch)
+          allow(self).to receive(:fetch) { |cmd| cmd.include?('--built') ? output(JSON.generate('ok' => true, 'damaged' => damaged), 0) : original.call(cmd) }
+        end
+
+        it 'is checked before pip can use it' do
+          expect(Puppet).not_to receive(:warning)
+          provider.create
+          check = [File.join(venv, 'bin', 'python'), '-I', '-c', described_class::FETCH_SCRIPT, built_dir, '--built', '/etc/ca.pem']
+          expect(commands.count(check)).to eq(1)
+          expect(commands.index(check)).to be < commands.index { |c| c.include?('--dry-run') }
+          expect(Dir.children(built_dir).size).to eq(2)
+        end
+
+        context 'when it is damaged' do
+          let(:damaged) { ['src-1.0-py3-none-any.whl'] }
+
+          it 'is deleted, so that it is built again' do
+            expect(Puppet).to receive(:warning).with(%r{src-1\.0-py3-none-any\.whl in #{built_dir} is damaged.*built again}).once
+            provider.create
+            expect(Dir.children(built_dir)).to eq(['other-1.0-py3-none-any.whl'])
+          end
+        end
+
+        it 'is not checked when a requirements file has hashes' do
+          File.write(req_file, "src==1.0 --hash=sha256:#{'a' * 64}\n")
+          provider.create
+          expect(commands.none? { |c| c.include?('--built') }).to be true
+        end
+      end
+
       it 'does not use the built wheels when a requirements file has hashes' do
         FileUtils.mkdir_p(built_dir)
         File.write(req_file, "src==1.0 --hash=sha256:#{'a' * 64}\n")
