@@ -102,7 +102,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       end
       result = answer(cmd)
       # As Puppet does, the message has the complete command
-      raise Puppet::ExecutionFailure, "Execution of '#{(cmd - [described_class::FETCH_SCRIPT]).join(' ')}' failed" if opts[:failonfail] && result.exitstatus != 0
+      raise Puppet::ExecutionFailure, "Execution of '#{(cmd - [described_class::FETCH_SCRIPT]).join(' ')}' failed: #{result}" if opts[:failonfail] && result.exitstatus != 0
       result
     end
   end
@@ -439,6 +439,32 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       expect(pip_steps).to eq([upgrade])
     end
 
+    context 'when the disk is full during its upgrade' do
+      let(:in_wheel_dir) { true }
+
+      before(:each) do
+        original = method(:answer)
+        allow(self).to receive(:answer) { |cmd| (cmd == upgrade) ? output('OSError: [Errno 28] No space left on device', 1) : original.call(cmd) }
+      end
+
+      # pip could not restore its own script
+      ['', 'Could not execute posix command: Permission denied'].each do |text|
+        it "fails without the index when pip then prints #{text.inspect}" do
+          allow(self).to receive(:pip_version) { commands.include?(upgrade) ? text : 'pip 23.0.1 from /x' }
+          expect { provider.create }.to raise_error(Puppet::Error, %r{Failed to upgrade pip in .*No space left on device})
+          expect(commands.none? { |c| c.include?('--pip') }).to be true
+          expect(steps).to be_empty
+        end
+      end
+
+      it 'warns and continues when the old pip still works' do
+        allow(self).to receive(:pip_version).and_return('pip 23.0.1 from /x')
+        expect(Puppet).to receive(:warning).with(%r{Failed to upgrade pip in .*No space left on device}).once
+        provider.create
+        expect(kind(steps.last)).to eq(:install)
+      end
+    end
+
     context 'when wheel_dir has no pip' do
       let(:pip_wheel) { nil }
 
@@ -539,6 +565,23 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
         provider.create
         expect(commands.none? { |c| c.include?('--pip') }).to be true
         expect(steps.map { |c| kind(c) }).to eq([:resolve_offline, :install])
+      end
+
+      it 'fails without the index when the disk has no space for that pip' do
+        original = method(:answer)
+        allow(self).to receive(:pip_version).and_return('pip 22.0.4 from /x')
+        allow(self).to receive(:answer) { |cmd| (cmd == upgrade) ? output('OSError: [Errno 28] No space left on device', 1) : original.call(cmd) }
+        expect { provider.create }.to raise_error(Puppet::Error, %r{Failed to upgrade pip in .*No space left on device})
+        expect(commands.none? { |c| c.include?('--pip') }).to be true
+        expect(commands.count { |c| c[1..2] == ['-m', 'venv'] }).to eq(1)
+      end
+
+      it 'is downloaded when that pip cannot be installed for another reason' do
+        original = method(:answer)
+        allow(self).to receive(:pip_version).and_return('pip 22.0.4 from /x')
+        allow(self).to receive(:answer) { |cmd| (cmd == upgrade) ? output('ERROR: invalid wheel', 1) : original.call(cmd) }
+        expect { provider.create }.to raise_error(Puppet::Error)
+        expect(commands.count { |c| c.include?('--pip') }).to eq(1)
       end
     end
 

@@ -173,6 +173,7 @@ module PythonVenvModel
     end
 
     def pip(target, words)
+      return fail("Could not execute posix command: Permission denied - #{words.first}") unless File.size?(words.first)
       installed = PythonVenvModel.packages(target)
       return fail('pip is broken') if installed['pip'].nil?
       return ok("pip #{installed['pip']} from x (python 3.11)") if words.last == '--version'
@@ -198,6 +199,9 @@ module PythonVenvModel
       log("install #{needed.map { |n, _| n }.join(',')}") if needed.any?
       needed.each { |name, version| install(target, name, version) }
       ok
+    rescue Errno::ENOSPC # pip cannot restore its own script on a full disk
+      File.truncate(File.join(target, 'bin', 'pip'), 0) if needed.to_h.key?('pip')
+      raise
     end
 
     def wanted_packages(words)
@@ -705,6 +709,8 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     'an upgrade in a copy' => [{ venv: :format2, exchange: true }, [[:change, :bump, '2']], ['refused', 'failed full copy', 'failed full install', 'failed full network']],
     'a first install' => [{ venv: :none, exchange: true }, [], ['failed full venv', 'failed full install', 'failed full network']],
     'a build from scratch' => [{ venv: :none, exchange: false }, [[:change, :add, '1'], [:run, :up], [:change, :remove, '1']], ['failed full venv', 'failed full install']],
+    'a repair' => [{ venv: :none, exchange: true }, [[:run, :up], [:damage]], ['failed full venv', 'failed full install']],
+    'a repair with an old pip' => [{ venv: :none, exchange: true, pip: model::OLD_PIP }, [[:run, :up], [:damage]], ['failed full venv', 'failed full install']],
   }.each do |name, (start, steps, wanted)|
     it "#{name} on a disk that is full at each point" do
       labels = [true, false].flat_map do |df|

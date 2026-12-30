@@ -62,7 +62,8 @@ All notable changes to this project will be documented in this file.
   warning, and the next rebuild tries again.
 - A `path` with a slash at the end, or with two slashes, is used in its shortest form.
 - On a full disk, the provider built the venv a second time. Now the run fails with the reason,
-  and the unfinished build is deleted, so the device has its space back.
+  and the unfinished build is deleted, so the device has its space back. This also applies when
+  the disk becomes full during the upgrade of pip: the provider does not ask the index for pip.
 - A requirements file with a byte order mark, with line ends that only python knows, or with
   text that is not UTF-8 is now read as pip reads it.
 

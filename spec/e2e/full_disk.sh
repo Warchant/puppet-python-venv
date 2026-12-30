@@ -52,6 +52,7 @@ print(server.server_address[1])
 server.serve_forever()') > "$WORK/port" &
 SERVER=$!
 for _ in $(seq 50); do [ -s "$WORK/port" ] && break; sleep 0.1; done
+INDEX="http://127.0.0.1:$(cat "$WORK/port")/simple"
 
 apply() { # prints the detailed exit code
   local rc=0
@@ -60,7 +61,7 @@ apply() { # prints the detailed exit code
       ensure             => present,
       requirements_files => ['$REQ'],
       wheel_dir          => '$WHLS',
-      pip_args           => ['--index-url', 'http://127.0.0.1:$(cat "$WORK/port")/simple'],
+      pip_args           => ['--index-url', '$INDEX'],
     }" >"$LOG" 2>&1 || rc=$?
   echo "$rc"
 }
@@ -80,13 +81,14 @@ unfinished() { # the number of files and builds that a failed run left
   { { ls "$SMALL/app/.venv.builds" | grep -vxF "$(basename "$(readlink "$VENV")")"; ls "$WHLS/.incoming"; } 2>/dev/null || true; } | wc -l
 }
 
-# walk <description> <version before> : one run with little space, then one with space
+# walk <description> <version before> [<tar with the files before>] : one run with little space,
+# then one with space
 walk() {
-  local name="$1" before="$2" mb free rc now
+  local name="$1" before="$2" files="${3:-}" mb free rc now
   for mb in $(seq "$FIRST" "$STEP" "$LAST"); do
     rm -rf "${SMALL:?}"/*
     mkdir -p "$SMALL/app"
-    if [ "$before" != none ]; then tar -C "$SMALL" -xf "$WORK/base.tar"; fi
+    if [ -n "$files" ]; then tar -C "$SMALL" -xf "$files"; fi
     echo 'big==2' > "$REQ"
     fallocate -l "$(($(free_kb) - mb * 1024))K" "$SMALL/ballast"
     free=$(($(free_kb) + $(wheels_kb)))
@@ -98,6 +100,7 @@ walk() {
       FULL=$((FULL + 1))
       check "$name, $mb MB free: fails" "$rc" 4
       check '  ... the log gives the reason' "$(grep -q 'No space left\|not enough disk space' "$LOG" && echo yes || echo no)" yes
+      check '  ... the log has no error of the index' "$(grep -c 'urlopen error' "$LOG")" 0
       check '  ... the old venv works' "$(big)" "$before"
       check '  ... no unfinished file or build is left' "$(unfinished)" 0
       now=$(($(free_kb) + $(wheels_kb)))
@@ -116,7 +119,17 @@ mkdir -p "$SMALL/app"
 echo 'big==1' > "$REQ"
 check 'the venv for the upgrades' "$(apply) $(big)" '2 1'
 tar -C "$SMALL" -cf "$WORK/base.tar" .
-walk 'upgrade' 1
+walk 'upgrade' 1 "$WORK/base.tar"
+
+# With all files in wheel_dir, a full disk must not send the run to the index
+rm -rf "${SMALL:?}"/*
+mkdir -p "$SMALL/app"
+tar -C "$SMALL" -xf "$WORK/base.tar"
+echo 'big==2' > "$REQ"
+check 'wheel_dir gets all files' "$(apply) $(big)" '2 2'
+tar -C "$SMALL" -cf "$WORK/whls.tar" whls
+INDEX='http://127.0.0.1:9/simple' # nothing answers there
+walk 'first install without the index' none "$WORK/whls.tar"
 
 echo
 echo "$FULL runs met a full disk, $ENOUGH runs had enough space"
