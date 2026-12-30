@@ -1941,6 +1941,10 @@ sys.exit(0 if result['ok'] else 1)
     Puppet.debug("Upgrading pip in #{venv_dir}")
     execute([pip_path, 'install', '--upgrade', 'pip'], failonfail: true, combine: true)
   rescue Puppet::ExecutionFailure => e
+    # On a full disk, pip can fail to restore its own script. Then no pip is left for the install,
+    # and to download one would hide the reason.
+    raise Puppet::Error, "Failed to upgrade pip in #{venv_dir}: #{mask_login(e.message)}" if disk_full?(e) && pip_version([pip_path]).nil?
+
     Puppet.warning("Failed to upgrade pip in #{venv_path}: #{e.message}")
   end
 
@@ -2178,6 +2182,9 @@ sys.exit(0 if result['ok'] else 1)
     begin
       upgrade_pip_from_wheel_dir(pip) if pip_in_wheel_dir?
     rescue Puppet::ExecutionFailure => e
+      # The index cannot help on a full disk
+      raise Puppet::Error, "Failed to upgrade pip in #{venv_dir}: #{mask_login(e.message)}" if disk_full?(e)
+
       Puppet.debug("Python venv #{venv_path}: no usable pip in #{resource[:wheel_dir]} (#{mask_login(e.message)})")
     end
     return if pip_at_least?(pip, min)
