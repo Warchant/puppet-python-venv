@@ -9,7 +9,8 @@ require 'timeout'
 #
 # A walk is a random sequence of steps: a Puppet run (with a good, bad or no network, and
 # sometimes a SIGKILL at a random point, or a disk that becomes full at a random point), a
-# change of the requirements, damage to a file.
+# change of the requirements, damage to a file, a file system that is mounted in the venv or
+# unmounted. The index can also refuse only pip.
 # Each run is the real provider in a forked process, on a real directory. Only the
 # commands (python, pip, cp, sync) are simulated. After each step the disk is compared
 # with a small model of these requirements:
@@ -24,9 +25,13 @@ require 'timeout'
 #   SPACE       a run that fails on a full disk gives back the space that it used, and does not
 #               start a second build, which would download again and fill the disk again. A run
 #               that would need a second venv does not start when there is no space for it
+#   REFUSED     when the index refuses a newer pip, the run continues with the old one
+#   ASIDE       a build that cannot be deleted gets another name once, and later runs change
+#               nothing. After the unmount, the next rebuild deletes it
 #   TERMINATES  each run ends
 #
-# MODEL_WALKS=<n> and MODEL_SEED=<n> make a long run. A failure prints the shortest walk.
+# MODEL_WALKS=<n> and MODEL_SEED=<n> make a long run. A failure prints the shortest walk. A run
+# with less than 400 walks from another seed does not check that it reached each rare case.
 module PythonVenvModel
   CORE = ['bin/python', 'bin/pip', 'bin/activate', 'pyvenv.cfg'].freeze
   PARTS = 4 # parts of one download
@@ -39,7 +44,7 @@ module PythonVenvModel
   class World
     attr_reader :dir, :plan
 
-    # plan: network (:up, :down or the number of parts until it breaks), kill (the number of
+    # plan: network (:up, :down, :nopip or the number of parts until it breaks), kill (the number of
     # a tick, or [event, n]: the tick n after an event, such as [:install, 1]), space (how many
     # blocks the run can use before the disk is full), df (false: df does not work), observe (see
     # tick)
@@ -181,7 +186,7 @@ module PythonVenvModel
 
       if words.include?('--report')
         return fail('no route to the index') unless network?
-        raise "pip #{installed['pip']} resolves with the index: it downloads whole files" if installed['pip'] < '25.3'
+        raise "pip #{installed['pip']} resolves with the index: it downloads whole files" if installed['pip'] < '25.3' && plan[:network] != :nopip
         log("resolve #{missing.map { |n, _| n }.join(',')}")
         File.write(words[words.index('--report') + 1], JSON.generate(needed))
         return ok
@@ -216,6 +221,7 @@ module PythonVenvModel
       result = { 'ok' => true, 'present' => [], 'downloaded' => [], 'errors' => [] }
       if report == '--pip'
         return ok('{"ok": false, "errors": ["pip: no route to the index"]}', 1) unless network?
+        return ok('{"ok": false, "refused": true, "errors": ["pip: HTTP 403"]}', 1) if plan[:network] == :nopip
         needed = { 'pip' => LATEST_PIP }
       else
         needed = JSON.parse(File.read(report))
@@ -258,6 +264,17 @@ module PythonVenvModel
         hook(File.singleton_class, [:symlink, :write, :binwrite], grows: true)
         hook(Dir.singleton_class, [:rmdir, :unlink])
         hook(Dir.singleton_class, [:mkdir], grows: true)
+        refuse_mounts
+      end
+
+      # A mount point moves with its parent directory, but nothing can delete it
+      def refuse_mounts
+        Dir.singleton_class.prepend(Module.new do
+          def rmdir(path)
+            raise Errno::EBUSY, path if PythonVenvModel.mounts(Observed.world.dir).include?(File.stat(path).ino)
+            super(path)
+          end
+        end)
       end
 
       def hook(target, names, grows: false)
@@ -275,6 +292,12 @@ module PythonVenvModel
   end
 
   module_function
+
+  # The inodes of the mount points: a copy of such a directory is a usual directory
+  def mounts(dir)
+    file = File.join(dir, 'mounts')
+    File.exist?(file) ? File.readlines(file).map(&:to_i) : []
+  end
 
   def parse(lines)
     lines.map { |l| l.split('==') }.to_h
@@ -333,6 +356,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     define_method(:initialize) do |dir, start|
       @dir = dir
       @labels = []
+      @mounts = 0 # all mounts of the walk
       @declared = { 'app' => '1', 'lib' => '1' }
       @exchange = start[:exchange]
       @pip = start[:pip]
@@ -450,6 +474,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       full = new_events.grep(%r{\Afull }).first
       free = new_events.map { |e| e[%r{\Adf (\d+)}, 1] }.compact.first&.to_i
       refused = result == :failed && new_events.last.to_s.start_with?('df ')
+      check('REFUSED', network != :nopip || kill || space || @pip || result == :ok) { "the run failed, events #{new_events}" }
       check('no violation', !File.exist?(path('violation'))) { File.read(path('violation')) }
 
       seen = model.look(venv)
@@ -503,11 +528,18 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     define_method(:finished) do
       check('DONE', model.look(venv) == @declared) { "seen #{model.look(venv)}, declared #{@declared}" }
       left = Dir.children(path('app')) - ['.venv.builds', 'venv'] + Dir.glob(path('app', '.venv.builds', '*')).reject { |f| File.realpath(f) == File.realpath(venv) }
-      check('no leftovers', left.empty?) { left.to_s }
+      aside = left.grep(%r{/undeletable-\h{8}\z})
+      check('no leftovers', (left - aside).empty?) { left.to_s }
+      check('ASIDE: one for each mount', aside.size <= @mounts) { "#{aside}, #{@mounts} mounts" }
+      label('set aside') if aside.any?
       before = events.size
+      files = all_files
       check('DONE: the next run succeeds', puppet_run(network: :down) == :ok) { File.exist?(path('violation')) ? File.read(path('violation')) : 'it failed' }
       check('DONE: the next run does nothing', events.size == before) { events.drop(before).to_s }
+      check('DONE: the next run changes no file', all_files == files) { "#{files - all_files} -> #{all_files - files}" }
     end
+
+    define_method(:all_files) { Dir.glob('**/*', File::FNM_DOTMATCH, base: path('app')).sort }
 
     define_method(:change) do |kind, version|
       @declared = case kind
@@ -530,6 +562,31 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       label('damage')
     end
 
+    define_method(:mount) do
+      point = File.join(venv, 'data')
+      return if !File.exist?(File.join(venv, 'bin')) || File.exist?(point)
+      Dir.mkdir(point)
+      File.write(path('mounts'), "#{File.stat(point).ino}\n", mode: 'a')
+      @mounts += 1
+      label('mount')
+    end
+
+    define_method(:unmount) do
+      return unless File.exist?(path('mounts'))
+      File.delete(path('mounts'))
+      label('unmount')
+    end
+
+    # The last step of a walk with a mount
+    define_method(:clean_up) do
+      return if @mounts.zero?
+      unmount
+      change(:bump, '9')
+      run(:up)
+      left = Dir.glob(path('app', '.venv.builds', 'undeletable-*'))
+      check('ASIDE: deleted after the unmount', left.empty? && @active == @declared) { "#{left}, active #{@active}" }
+    end
+
     define_method(:converge) do
       run(:up)
       check('CONVERGES', @active == @declared) do
@@ -548,13 +605,15 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     start = { venv: [:none, :format2, :legacy][random.rand(3)], exchange: random.rand(4) != 3, pip: (model::OLD_PIP if random.rand(4) == 3) }
     versions = ['1', '2', '3']
     steps = Array.new(random.rand(2..9)) do
-      case random.rand(10)
+      case random.rand(13)
       when 0..5
-        [:run, [:up, :down, random.rand(1..9), random.rand(1..9)][random.rand(4)], [nil, nil, random.rand(1..90)][random.rand(3)],
+        [:run, [:up, :down, random.rand(1..9), random.rand(1..9), :nopip][random.rand(5)], [nil, nil, random.rand(1..90)][random.rand(3)],
          [nil, nil, random.rand(0..50)][random.rand(3)], random.rand(2).zero?]
       when 6..7 then [:change, :bump, versions[random.rand(3)]]
       when 8 then [:change, [:add, :remove][random.rand(2)], versions[random.rand(3)]]
-      else [:damage]
+      when 9 then [:damage]
+      when 10..11 then [:mount]
+      else [:unmount]
       end
     end
     [start, steps]
@@ -565,7 +624,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     dir = Dir.mktmpdir('python_venv_model')
     walker_instance = walker.new(dir, start)
     begin
-      (steps + [[:converge]]).each { |s| walker_instance.step(*s) }
+      (steps + [[:converge], [:clean_up]]).each { |s| walker_instance.step(*s) }
       [walker_instance.labels, nil]
     rescue RuntimeError => e
       [walker_instance.labels, e.message]
@@ -608,6 +667,12 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       [{ venv: :format2, exchange: true }, [[:change, :add, '1'], [:run, :up], [:change, :remove, '1'], [:run, :up]], ['build from scratch']],
     'a damaged venv is repaired without network' =>
       [{ venv: :none, exchange: true }, [[:run, :up], [:damage], [:run, :down]], ['damage', 'finished without network']],
+    'an old build with a mount point is set aside once' =>
+      [{ venv: :format2, exchange: true }, [[:mount], [:change, :bump, '2'], [:run, :up], [:change, :bump, '3'], [:run, :up]], ['mount', 'set aside', 'unmount']],
+    'an index without pip does not stop an upgrade' =>
+      [{ venv: :format2, exchange: true }, [[:change, :bump, '2'], [:run, :nopip]], ['ok nopip network', 'upgrade in a copy']],
+    'a pip that is too old for wheel_dir needs the newer one' =>
+      [{ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :nopip]], ['failed nopip network']],
   }.each do |name, (start, steps, wanted)|
     it(name) { expect_walk(start, steps, wanted) }
   end
@@ -623,6 +688,15 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       end
       expect(labels).to include('killed up network', 'ok up network', 'switched, then killed', *wanted)
     end
+  end
+
+  # The kill can leave the old directory next to the path, and the next run has a new version
+  it 'an upgrade of a venv with a mount point, killed at each point' do
+    walks = (1..400).lazy.map do |kill|
+      expect_walk({ venv: :format2, exchange: true }, [[:mount], [:change, :bump, '2'], [:run, :up, kill], [:change, :bump, '3'], [:run, :up]])
+    end
+    labels = walks.take_while { |found| found.include?('killed up network') }.to_a.flatten
+    expect(labels).to include('switched, then killed', 'set aside', 'unmount')
   end
 
   # The same for a disk that becomes full. Then there is space again, but no network. Without
@@ -676,10 +750,10 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       end
     end
     puts "    #{count} walks from seed #{seed}: #{labels.sort_by { |_, n| -n }.map { |l, n| "#{l} #{n}" }.join(', ')}" if ENV['MODEL_WALKS']
-    next if count < 60
+    next if count < 400 && (ENV['MODEL_SEED'] || ENV['MODEL_WALKS'])
     expect(labels.keys).to include('start format2', 'start legacy', 'ok up network', 'ok bad network', 'ok down network', 'failed bad network',
                                    'failed down network', 'killed up network', 'killed bad network', 'upgrade in a copy', 'continued in a copy',
                                    'build from scratch', 'finished without network', 'change bump', 'change add', 'change remove', 'damage',
-                                   'failed full disk', 'refused')
+                                   'failed full disk', 'refused', 'mount', 'unmount', 'set aside', 'ok nopip network', 'failed nopip network')
   end
 end
