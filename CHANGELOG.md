@@ -77,6 +77,9 @@ All notable changes to this project will be documented in this file.
   becomes full.
 - Fuzz tests: the download gets random answers from a server, and the reader of requirements
   files gets random files. `spec/e2e/full_disk.sh` runs real puppet and pip on a small disk.
+- Tests of a disk that loses data: a written file is empty without an error, or the power goes
+  off. The model test does this at each write, and `spec/e2e/lossy_disk.py` with real puppet and
+  pip.
 
 ## Release 0.1.3
 
