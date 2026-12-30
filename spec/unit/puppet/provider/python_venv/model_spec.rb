@@ -10,7 +10,10 @@ require 'timeout'
 # A walk is a random sequence of steps: a Puppet run (with a good, bad or no network, and
 # sometimes a SIGKILL at a random point, or a disk that becomes full at a random point), a
 # change of the requirements, damage to a file, a file system that is mounted in the venv or
-# unmounted. The index can also refuse only pip.
+# unmounted. The index can also refuse only pip. The disk can lose data in two ways:
+#
+#   empty  one write reports success, but the file has no bytes
+#   power  the power goes off: files that were not written to the disk (fsync, sync) are empty
 # Each run is the real provider in a forked process, on a real directory. Only the
 # commands (python, pip, cp, sync) are simulated. After each step the disk is compared
 # with a small model of these requirements:
@@ -18,10 +21,10 @@ require 'timeout'
 #   WORKS       a venv that worked is at the path at each moment of a run, whatever happens
 #   ALL_OR_NONE the venv has the old packages or the new ones, never a mix
 #   DONE        a successful run gives the declared packages, and the next run does nothing
-#   ONCE        no part of a file is downloaded twice
+#   ONCE        no part of a file is downloaded twice, if the disk did not lose it
 #   OFFLINE     when wheel_dir has all files, a run succeeds and uses no network
 #   REUSE       a build from scratch occurs only when a copy is not possible
-#   CONVERGES   one good run repairs everything
+#   CONVERGES   one good run repairs everything, also after the disk lost data
 #   SPACE       a run that fails on a full disk gives back the space that it used, and does not
 #               start a second build, which would download again and fill the disk again. A run
 #               that would need a second venv does not start when there is no space for it
@@ -46,12 +49,13 @@ module PythonVenvModel
 
     # plan: network (:up, :down, :nopip or the number of parts until it breaks), kill (the number of
     # a tick, or [event, n]: the tick n after an event, such as [:install, 1]), space (how many
-    # blocks the run can use before the disk is full), df (false: df does not work), observe (see
-    # tick)
+    # blocks the run can use before the disk is full), df (false: df does not work), empty (the
+    # number of the write that gives an empty file), observe (see tick)
     def initialize(dir, plan)
       @dir = dir
       @plan = plan
       @ticks = 0
+      @writes = 0
       @capacity = PythonVenvModel.used(dir) + plan[:space] if plan[:space]
       @budget = plan[:network].is_a?(Integer) ? plan[:network] : nil
     end
@@ -77,6 +81,20 @@ module PythonVenvModel
       @observing = false
     end
 
+    # Called after each write of a file
+    def wrote(path)
+      @writes += 1
+      IO.write(path('unsynced'), "+#{File.stat(path).ino}\n", mode: 'a')
+      return unless plan[:empty] == @writes
+      File.truncate(path, 0)
+      log("emptied #{File.basename(path)}")
+    end
+
+    # Called after a sync of one file, or of the complete disk
+    def synced(path = nil)
+      IO.write(path('unsynced'), path ? "-#{File.stat(path).ino}\n" : "-all\n", mode: 'a')
+    end
+
     # Called before a write that needs a new block
     def need_space
       return if @capacity.nil? || PythonVenvModel.used(dir) < @capacity
@@ -94,11 +112,15 @@ module PythonVenvModel
     def simulate(words)
       return venv(words.last) if words[1..2] == ['-m', 'venv']
       return copy(words[2], words[3]) if words.first == 'cp'
-      return ok if words.first == 'sync'
+      if words.first == 'sync'
+        synced
+        return ok
+      end
       return df if words.first == 'df'
 
       script = words[3] if words[1..2] == ['-I', '-c']
       provider = Puppet::Type::Python_venv::ProviderPip
+      return fail("Could not execute posix command: Permission denied - #{words.first}") if words.first.start_with?(dir) && !File.size?(words.first)
       return relocate(*words.last(3)) if script == provider::RELOCATE_SCRIPT
       return verify(words[4], words[5]) if script == provider::VERIFY_SCRIPT
       return fetch(words[4], words[5]) if script == provider::FETCH_SCRIPT
@@ -156,13 +178,15 @@ module PythonVenvModel
         file = File.join(tmp, f)
         text = File.read(file)
         File.write(file, text.sub(from, to))
+        synced(file)
       end
       ok('{"ok": true}')
     end
 
     def verify(_mode, target)
       packages = PythonVenvModel.packages(target)
-      ok = packages.values.none?(&:nil?)
+      # No RECORD has bin/activate, and the real check does not see it
+      ok = packages.values.none?(&:nil?) && (CORE - ['bin/activate']).all? { |f| File.size?(File.join(target, f)) }
       ok(JSON.generate('ok' => ok, 'errors' => ok ? [] : ['damaged'], 'python' => '3.11', 'executable' => BASE_PYTHON,
                        'distributions' => packages.map { |n, v| "#{n}==#{v}" }.sort, 'files' => packages.size), ok ? 0 : 1)
     end
@@ -173,7 +197,6 @@ module PythonVenvModel
     end
 
     def pip(target, words)
-      return fail("Could not execute posix command: Permission denied - #{words.first}") unless File.size?(words.first)
       installed = PythonVenvModel.packages(target)
       return fail('pip is broken') if installed['pip'].nil?
       return ok("pip #{installed['pip']} from x (python 3.11)") if words.last == '--version'
@@ -183,7 +206,9 @@ module PythonVenvModel
       needed = wanted.reject { |name, version| installed[name] == version && !force }
       offline = words.include?('--no-index')
       wheel_dir = words[words.index('--find-links') + 1]
-      missing = needed.reject { |name, version| File.exist?(File.join(wheel_dir, wheel(name, version))) }
+      wheels = needed.to_h { |name, version| [name, File.join(wheel_dir, wheel(name, version))] }
+      missing = needed.reject { |name, _| File.exist?(wheels[name]) }
+      damaged = (needed.keys - missing.keys).reject { |name| File.size(wheels[name]) == PARTS }
 
       if words.include?('--report')
         return fail('no route to the index') unless network?
@@ -193,14 +218,17 @@ module PythonVenvModel
         return ok
       end
       return fail('not in wheel_dir') if offline && missing.any?
+      return fail("ERROR: Wheel '#{damaged.first}' is invalid.") if damaged.any?
       raise "pip uses the network: #{words}" unless offline
       return ok if words.include?('--dry-run')
 
       log("install #{needed.map { |n, _| n }.join(',')}") if needed.any?
+      script = File.join(target, 'bin', 'pip')
+      File.write(script, "#{target}\n") if needed.key?('pip')
       needed.each { |name, version| install(target, name, version) }
       ok
     rescue Errno::ENOSPC # pip cannot restore its own script on a full disk
-      File.truncate(File.join(target, 'bin', 'pip'), 0) if needed.to_h.key?('pip')
+      File.truncate(script, 0) if needed&.key?('pip')
       raise
     end
 
@@ -221,26 +249,36 @@ module PythonVenvModel
 
     def fetch(wheel_dir, report)
       incoming = File.join(wheel_dir, '.incoming')
-      FileUtils.mkdir_p(incoming)
+      begin
+        FileUtils.mkdir_p(incoming)
+      rescue Errno::ENOSPC
+        return ok('{"ok": false, "errors": ["wheel fetch crashed: OSError(28, \'No space left on device\')"]}', 1)
+      end
       result = { 'ok' => true, 'present' => [], 'downloaded' => [], 'errors' => [] }
       if report == '--pip'
         return ok('{"ok": false, "errors": ["pip: no route to the index"]}', 1) unless network?
         return ok('{"ok": false, "refused": true, "errors": ["pip: HTTP 403"]}', 1) if plan[:network] == :nopip
         needed = { 'pip' => LATEST_PIP }
       else
-        needed = JSON.parse(File.read(report))
+        begin
+          needed = JSON.parse(File.read(report))
+        rescue JSON::ParserError => e
+          return ok(JSON.generate('ok' => false, 'errors' => ["wheel fetch crashed: #{e.class}"]), 1)
+        end
       end
       needed.each do |name, version|
         file = wheel(name, version)
-        next result['present'] << file if File.exist?(File.join(wheel_dir, file))
+        stored = File.join(wheel_dir, file)
+        next result['present'] << file if File.size?(stored) == PARTS
         part = File.join(incoming, "#{file}.part")
         have = File.exist?(part) ? File.size(part) : 0
         begin
           while have < PARTS && network?
             @budget -= 1 if @budget
             File.write(part, 'x', mode: 'a')
-            log("part #{file} #{have}")
-            have += 1
+            size = File.size(part)
+            log("part #{file} #{have}") if size == have + 1
+            have = size # less when the disk lost the file
           end
         rescue Errno::ENOSPC
           FileUtils.rm_f(part)
@@ -249,7 +287,13 @@ module PythonVenvModel
           break
         end
         next result['errors'] << "#{file}: gave up" if have < PARTS
-        File.rename(part, File.join(wheel_dir, file))
+        if File.size(part) != PARTS # the hash is not correct
+          File.delete(part)
+          log("dropped #{file}")
+          next result['errors'] << "#{file}: sha256 mismatch"
+        end
+        synced(part)
+        File.rename(part, stored)
         result['downloaded'] << file
       end
       result['ok'] = result['errors'].empty?
@@ -266,9 +310,34 @@ module PythonVenvModel
         self.world = world
         hook(File.singleton_class, [:rename, :delete, :unlink])
         hook(File.singleton_class, [:symlink, :write, :binwrite], grows: true)
+        watch_writes
         hook(Dir.singleton_class, [:rmdir, :unlink])
         hook(Dir.singleton_class, [:mkdir], grows: true)
         refuse_mounts
+      end
+
+      # Each file that has new content: File.write, and File.open as write_file_durably uses it
+      def watch_writes
+        File.singleton_class.prepend(Module.new do
+          [:write, :binwrite].each do |name|
+            define_method(name) do |path, *args, **options|
+              super(path, *args, **options).tap { Observed.world.wrote(path) }
+            end
+          end
+
+          def open(path, *args, **options)
+            writes = block_given? && args.first.is_a?(Integer) && (args.first & File::WRONLY).positive?
+            return super unless writes
+            fsync = false
+            result = super(path, *args, **options) do |file|
+              file.define_singleton_method(:fsync) { (fsync = true) && super() }
+              yield file
+            end
+            Observed.world.wrote(path)
+            Observed.world.synced(path) if fsync
+            result
+          end
+        end)
       end
 
       # A mount point moves with its parent directory, but nothing can delete it
@@ -363,6 +432,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       @mounts = 0 # all mounts of the walk
       @declared = { 'app' => '1', 'lib' => '1' }
       @exchange = start[:exchange]
+      @list = start[:list] # the module writes the requirements to a file
       @pip = start[:pip]
       @active = nil # the packages that the path must have; nil when no working venv is known
       @blocked = nil # the reason why the next build cannot start as a copy
@@ -380,8 +450,8 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
 
     define_method(:resource) do
       File.write(path('requirements.txt'), lines(@declared))
-      Puppet::Type.type(:python_venv).new(path: venv, python_executable: '/usr/bin/python3', atomic: true, incremental: true,
-                                          requirements_files: [path('requirements.txt')], wheel_dir: wheel_dir)
+      source = @list ? { requirements: lines(@declared).split("\n") } : { requirements_files: [path('requirements.txt')] }
+      Puppet::Type.type(:python_venv).new(path: venv, python_executable: '/usr/bin/python3', atomic: true, incremental: true, wheel_dir: wheel_dir, **source)
     end
 
     # The venv before the first run: none, or a directory from an older module version
@@ -466,19 +536,28 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       send(name, *args)
     end
 
-    define_method(:run) do |network, kill = nil, space = nil, df = true|
+    # `lost`: {empty: number of the write}, or {power: seed}, for a kill that is a power failure
+    define_method(:run) do |network, kill = nil, space = nil, df = true, lost = {}|
       have = (@declared.map { |n, v| "#{n}-#{v}-py3-none-any.whl" } + ["pip-#{model::LATEST_PIP}-py3-none-any.whl"])
-             .all? { |f| File.exist?(File.join(wheel_dir, f)) }
+             .all? { |f| File.size?(File.join(wheel_dir, f)) == model::PARTS }
+      FileUtils.rm_f(path('unsynced'))
       committed = @active == @declared
       before = events.size
       used = model.used_without_wheels(@dir)
       size = model.blocks(venv)
-      result = puppet_run(network: network, kill: kill, space: space, df: df)
+      result = puppet_run(network: network, kill: kill, space: space, df: df, empty: lost[:empty])
+      power_failure(Random.new(lost[:power])) if lost[:power] && result == :killed
       new_events = events.drop(before)
+      emptied = new_events.grep(%r{\Aemptied })
+      if emptied.any?
+        @blocked ||= 'a file was emptied'
+        label("#{result} emptied")
+        emptied.each { |e| label("emptied #{e[%r{\.(part|whl)|[a-z_]+\z|\.[a-z_]+}]}") }
+      end
       full = new_events.grep(%r{\Afull }).first
       free = new_events.map { |e| e[%r{\Adf (\d+)}, 1] }.compact.first&.to_i
       refused = result == :failed && new_events.last.to_s.start_with?('df ')
-      check('REFUSED', network != :nopip || kill || space || @pip || result == :ok) { "the run failed, events #{new_events}" }
+      check('REFUSED', network != :nopip || kill || space || emptied.any? || @pip || result == :ok) { "the run failed, events #{new_events}" }
       check('no violation', !File.exist?(path('violation'))) { File.read(path('violation')) }
 
       seen = model.look(venv)
@@ -487,12 +566,13 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
       parts = events.each_with_object([]) do |e, list|
         list << e if e.start_with?('part ')
         list.reject! { |p| p.start_with?(e.sub('dropped', 'part')) } if e.start_with?('dropped ')
+        list.reject! { |p| p.start_with?(e.sub('emptied', 'part').sub(%r{\.part\z}, '')) } if e.start_with?('emptied ')
       end
       check('ONCE', parts.uniq.size == parts.size) { parts.tally.select { |_, n| n > 1 }.to_s }
-      check('OFFLINE uses no network', !have || new_events.grep(%r{\A(network|part|resolve)}).empty?) { new_events.to_s }
-      check('OFFLINE succeeds', !have || full || refused || result != :failed) { "failed with all files in wheel_dir, events #{new_events}" }
+      check('OFFLINE uses no network', !have || emptied.any? || new_events.grep(%r{\A(network|part|resolve)}).empty?) { new_events.to_s }
+      check('OFFLINE succeeds', !have || emptied.any? || full || refused || result != :failed) { "failed with all files in wheel_dir, events #{new_events}" }
       check('REUSE', !new_events.include?('venv') || @active.nil? || @blocked || attempts_used?(new_events)) { "built from scratch, events #{new_events}" }
-      check('one build in a failed download', new_events.count('venv') <= 1 || have) { new_events.to_s }
+      check('one build in a failed download', new_events.count('venv') <= 1 || have || emptied.any?) { new_events.to_s }
       check('SPACE: a second venv only with space for it', free.nil? || refused == (free < size * 1.1)) { "#{free} blocks free, the venv has #{size}, events #{new_events}" }
       if refused
         check('SPACE: a refused run writes nothing', new_events.size == 1 && model.used_without_wheels(@dir) <= used) { new_events.to_s }
@@ -527,6 +607,23 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     # A copy in which MAX_INCREMENTAL_ATTEMPTS installs stopped is not used again
     define_method(:attempts_used?) do |new_events|
       new_events.include?('venv') && events.take(events.size - new_events.size).reverse.take_while { |e| e != 'copy' }.grep(%r{\Ainstall}).size >= provider_class::MAX_INCREMENTAL_ATTEMPTS
+    end
+
+    # Files that were not written to the disk are empty after the next start. Not each one: the
+    # system writes some of them earlier.
+    define_method(:power_failure) do |random|
+      label('power failure')
+      return unless File.exist?(path('unsynced'))
+      unsynced = File.readlines(path('unsynced'), chomp: true).each_with_object([]) do |line, list|
+        next list.clear if line == '-all'
+        line.start_with?('+') ? list << line[1..].to_i : list.delete(line[1..].to_i)
+      end
+      Dir.glob('{app,whls}/**/*', File::FNM_DOTMATCH, base: @dir).sort.each do |f|
+        file = path(f)
+        next if File.symlink?(file) || !File.file?(file) || !unsynced.include?(File.stat(file).ino) || random.rand(4).zero?
+        File.truncate(file, 0)
+        IO.write(path('events'), "emptied #{File.basename(f)}\n", mode: 'a')
+      end
     end
 
     define_method(:finished) do
@@ -606,13 +703,14 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
 
   # Choice 0 of each list is the simplest one
   define_method(:random_walk) do |random|
-    start = { venv: [:none, :format2, :legacy][random.rand(3)], exchange: random.rand(4) != 3, pip: (model::OLD_PIP if random.rand(4) == 3) }
+    start = { venv: [:none, :format2, :legacy][random.rand(3)], exchange: random.rand(4) != 3, pip: (model::OLD_PIP if random.rand(4) == 3),
+              list: random.rand(2) == 1 }
     versions = ['1', '2', '3']
     steps = Array.new(random.rand(2..9)) do
       case random.rand(13)
       when 0..5
         [:run, [:up, :down, random.rand(1..9), random.rand(1..9), :nopip][random.rand(5)], [nil, nil, random.rand(1..90)][random.rand(3)],
-         [nil, nil, random.rand(0..50)][random.rand(3)], random.rand(2).zero?]
+         [nil, nil, random.rand(0..50)][random.rand(3)], random.rand(2).zero?, [{}, {}, { empty: random.rand(1..60) }, { power: random.rand(1000) }][random.rand(4)]]
       when 6..7 then [:change, :bump, versions[random.rand(3)]]
       when 8 then [:change, [:add, :remove][random.rand(2)], versions[random.rand(3)]]
       when 9 then [:damage]
@@ -721,9 +819,35 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     end
   end
 
+  # A disk that loses data: one empty file for each write of a run, and a power failure at each
+  # point of a run. The next run has network, and the run after it does not.
+  {
+    'a first install' => [{ venv: :none, exchange: true }, []],
+    'an upgrade in a copy' => [{ venv: :format2, exchange: true }, [[:change, :bump, '2']]],
+    'a build from scratch' => [{ venv: :none, exchange: true }, [[:change, :add, '1'], [:run, :up], [:change, :remove, '1']]],
+    'an upgrade from a directory without the exchange of names' => [{ venv: :format2, exchange: false }, [[:change, :bump, '2']]],
+  }.each do |name, (start, steps)|
+    [false, true].each do |list|
+      from = list ? 'the list of the module' : 'a requirements file'
+      it "#{name} from #{from}: an empty file at each write" do
+        walks = (1..400).lazy.map { |write| expect_walk(start.merge(list: list), steps + [[:run, :up, nil, nil, true, { empty: write }], [:run, :up], [:run, :down]]) }
+        labels = walks.take_while { |found| found.grep(%r{emptied}).any? }.to_a.flatten
+        expect(labels).to include('ok emptied', 'failed emptied')
+      end
+
+      next if list && name != 'an upgrade in a copy'
+
+      it "#{name} from #{from}: a power failure at each point" do
+        walks = (1..400).lazy.map { |kill| expect_walk(start.merge(list: list), steps + [[:run, :up, kill, nil, true, { power: kill }], [:run, :up], [:run, :down]]) }
+        labels = walks.take_while { |found| found.include?('power failure') }.to_a.flatten
+        expect(labels).to include('power failure', 'killed emptied')
+      end
+    end
+  end
+
   it 'a pip that a killed upgrade broke in the copy does not block the next runs' do
-    # Tick 2 is between the two files of the package
-    expect_walk({ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :up, [:install, 2]], [:run, :up]],
+    # Tick 1 is before the script of pip, tick 3 is between the two files of the package
+    expect_walk({ venv: :format2, exchange: true, pip: model::OLD_PIP }, [[:change, :bump, '2'], [:run, :up, [:install, 3]], [:run, :up]],
                 ['killed up network', 'upgrade in a copy'])
   end
 
@@ -743,7 +867,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
   end
 
   it 'random walks' do
-    seed = Integer(ENV.fetch('MODEL_SEED', '1'))
+    seed = Integer(ENV.fetch('MODEL_SEED', '4000'))
     count = Integer(ENV.fetch('MODEL_WALKS', '60'))
     labels = Hash.new(0)
     count.times do |i|
@@ -760,6 +884,7 @@ describe 'python_venv: model of atomic, incremental installs from wheel_dir' do
     expect(labels.keys).to include('start format2', 'start legacy', 'ok up network', 'ok bad network', 'ok down network', 'failed bad network',
                                    'failed down network', 'killed up network', 'killed bad network', 'upgrade in a copy', 'continued in a copy',
                                    'build from scratch', 'finished without network', 'change bump', 'change add', 'change remove', 'damage',
-                                   'failed full disk', 'refused', 'mount', 'unmount', 'set aside', 'ok nopip network', 'failed nopip network')
+                                   'failed full disk', 'refused', 'mount', 'unmount', 'set aside', 'ok nopip network', 'failed nopip network',
+                                   'power failure', 'ok emptied', 'failed emptied', 'killed emptied')
   end
 end
