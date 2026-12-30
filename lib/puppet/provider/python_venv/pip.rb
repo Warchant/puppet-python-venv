@@ -2063,10 +2063,16 @@ sys.exit(0 if result['ok'] else 1)
   # turn off), then wheel_dir is the one source. Without wheel_dir: pip_args as they are.
   # `hashes`: does pip check a hash for each package? Then the wheels that were built here are
   # not a source: a requirement has the hash of the source archive, not of such a wheel.
-  def install_pip_args(hashes: false)
+  # `sources`: can pip take a source archive? It then builds the package itself, or takes an old
+  # build from its cache, and nothing checks that wheel. So an install takes only wheels.
+  def install_pip_args(hashes: false, sources: hashes)
     return resource[:pip_args] unless resource[:wheel_dir]
 
-    local_only_args(resource[:pip_args]) + ['--no-index', '--find-links', resource[:wheel_dir]] + built_wheels_args(hashes)
+    args = local_only_args(resource[:pip_args]) + ['--no-index', '--find-links', resource[:wheel_dir]] + built_wheels_args(hashes)
+    # With --no-binary, the user does not want a wheel, and wheel_dir can have one for another venv
+    return args if sources || args.any? { |a| a.start_with?('--no-binary') }
+
+    args + ['--only-binary', ':all:']
   end
 
   # Wheels that build_wheel made from source archives. They are not in wheel_dir itself: pip
@@ -2130,10 +2136,12 @@ sys.exit(0 if result['ok'] else 1)
 
   # Make sure wheel_dir has every file that `pip install <targets>` needs. `hashes`: does pip
   # check a hash for each package?
-  # 1. Offline first: if pip can resolve from wheel_dir only, there is nothing to do,
-  #    and no network is used.
-  # 2. Otherwise pip resolves with the index (pip_args) and writes a report with the URL
-  #    and hash of each file. FETCH_SCRIPT stores the missing files.
+  # 1. Offline first: if pip can resolve from the wheels in wheel_dir, there is nothing to
+  #    do, and no network is used.
+  # 2. If only the build of a source archive is missing, pip resolves from wheel_dir too.
+  # 3. Otherwise pip resolves with the index (pip_args).
+  # For 2 and 3, pip writes a report with the URL and hash of each file. FETCH_SCRIPT stores
+  # the missing files, and a wheel is built from each source archive.
   def fill_wheel_dir(targets, pip, hashes:)
     wheel_dir = resource[:wheel_dir]
     resolve = pip + ['install', '--dry-run', '--quiet'] + targets
@@ -2144,11 +2152,12 @@ sys.exit(0 if result['ok'] else 1)
       return
     end
 
-    use_resolver_pip(pip)
-
     report = File.join(venv_dir, '.wheel_report.json')
     begin
-      resolve_with_index(resolve + resource[:pip_args] + ['--find-links', wheel_dir] + built_wheels_args(hashes) + ['--report', report])
+      unless !hashes && source_without_wheel? && command_ok?(resolve + install_pip_args(sources: true) + ['--report', report])
+        use_resolver_pip(pip)
+        resolve_with_index(resolve + resource[:pip_args] + ['--find-links', wheel_dir] + built_wheels_args(hashes) + ['--report', report])
+      end
       result = store_files(report)
     ensure
       File.delete(report) if File.exist?(report)
@@ -2158,6 +2167,16 @@ sys.exit(0 if result['ok'] else 1)
     return if hashes
 
     Array(result['sources']).each { |source| build_wheel(source, pip) }
+  end
+
+  # Has wheel_dir a source archive that no wheel was built from? A run stopped before the build,
+  # or the user put it there. A wrong answer is no fault: it costs or saves one try to resolve.
+  def source_without_wheel?
+    names = ->(dir) { File.directory?(dir) ? Dir.children(dir).reject { |f| f.start_with?('.') } : [] }
+    key = ->(name, version) { "#{name}-#{version}".downcase.gsub(%r{[-_.]+}, '-') }
+    built = names.call(built_wheels_dir).map { |f| key.call(*f.split('-').first(2)) }
+    sources = names.call(resource[:wheel_dir]).reject { |f| f.end_with?('.whl') }
+    sources.any? { |f| !built.include?(key.call(*f.sub(%r{\.(zip|tgz|tar(\.\w+)?)\z}, '').rpartition('-').values_at(0, 2))) }
   end
 
   # There is no hash for a wheel that was built here, and pip prefers it to the source archive. So

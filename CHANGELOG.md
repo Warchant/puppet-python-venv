@@ -64,6 +64,7 @@ All notable changes to this project will be documented in this file.
   installs nothing for it, so a venv without packages could replace the working one.
 - A wheel in `.built/` that is damaged does not stop each run. It is deleted, and built again.
   A new wheel is not stored when a file in it is empty, but not empty in the source archive.
+  With `wheel_dir`, pip installs only wheels, and never its own build of a source archive.
 - An empty file in `bin/` is a failed check. Before, an empty script could count as correct, as
   pip takes its hash from the disk.
 - A damaged pip in the copy for an upgrade does not stop each run. The provider makes a new copy.

@@ -165,7 +165,10 @@ Notes:
   also after a redirect. pip keyrings and client certificates are not supported.
 - A source archive (`.tar.gz`) is stored, and then a wheel is built from it once and stored
   in `<wheel_dir>/.built/`. The build takes its requirements (for example `setuptools`) from
-  the index. A later install uses the wheel, without network and without a build.
+  the index, or from `wheel_dir`. A later install uses the wheel, without network and without a
+  build. The provider checks the new wheel, and pip takes only wheels from `wheel_dir`
+  (`--only-binary :all:`). pip still builds a package itself, without this check, for a
+  requirement that is a URL, a path or `-e`, with `--no-binary`, and with `--hash`.
 - With `--hash` in a requirements file, no wheel is built, because the hash is for the source
   archive. Then `wheel_dir` must have the build requirements. Prefer wheels. Such an install
   does not use `.built/`: a wheel that another venv built there has no hash in the file.

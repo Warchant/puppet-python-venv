@@ -102,7 +102,21 @@ check '  ... next run is a no-op' "$(apply 'verify => hash,')" 0
 rm -rf "$VENV" "$WORK/.venv.builds"
 mkdir -p "$WORK/src/srconly" "$WORK/private"
 echo 'VALUE = 1' > "$WORK/src/srconly/__init__.py"
-echo 'from setuptools import setup; setup(name="srconly", version="1.0", packages=["srconly"])' > "$WORK/src/setup.py"
+cat > "$WORK/src/setup.py" <<EOF
+import os
+from setuptools import setup
+from setuptools.command.build_py import build_py
+
+
+class Build(build_py):
+    def run(self):
+        super().run()
+        if os.path.exists('$WORK/lose'):  # the disk loses the content of a file
+            open(os.path.join(self.build_lib, 'srconly', '__init__.py'), 'w').close()
+
+
+setup(name='srconly', version='1.0', packages=['srconly'], cmdclass={'build_py': Build})
+EOF
 printf 'Metadata-Version: 1.0\nName: srconly\nVersion: 1.0\n' > "$WORK/src/PKG-INFO"
 tar -C "$WORK" --transform 's,^src,srconly-1.0,' -czf "$WORK/private/srconly-1.0.tar.gz" src
 echo 'srconly==1.0' > "$REQ"
@@ -112,6 +126,38 @@ check '  ... no build directory is left' "$(parts)" 0
 rm "$VENV/.requirements_state"
 check '  ... a rebuild needs no network and no build' "$(apply "$NO_NETWORK")" 2
 check '  ... next run is a no-op' "$(apply)" 0
+
+# --- pip never installs its own build of a source archive: nothing would check it ----
+# As after a run that stopped before the build: there is the archive, and no wheel.
+srconly_value() { "$VENV/bin/python" -I -c 'import srconly; print(srconly.VALUE)' 2>/dev/null || echo none; }
+"$VENV/bin/pip" download --quiet --no-deps --dest "$WORK/tools" setuptools
+no_wheel() { # also not in the cache of pip
+  rm -rf "${WHLS:?}/.built" "${VENV:?}/.requirements_state"
+  "$VENV/bin/pip" cache remove srconly >/dev/null 2>&1 || true
+}
+
+no_wheel
+touch "$WORK/lose"
+cp "$WORK"/tools/setuptools-*.whl "$WHLS/"
+check 'no wheel, and the build loses a file: the run fails' "$(apply "$NO_NETWORK")" 4
+check '  ... with the reason' "$(log_has 'is empty in the wheel, but not in the source archive')" yes
+rm "$WORK/lose"
+check '  ... the next run needs no network' "$(apply "$NO_NETWORK")" 2
+check '  ... and installs the complete package' "$(srconly_value)" 1
+check '  ... from a new wheel in .built/' "$(ls "$WHLS/.built" | grep -c '^srconly-1.0-py3-none-any.whl$')" 1
+check '  ... next run is a no-op' "$(apply)" 0
+
+# A run was killed after pip put a damaged wheel in its cache, and before the check of the wheel
+no_wheel
+touch "$WORK/lose"
+"$VENV/bin/pip" wheel --quiet --no-deps --wheel-dir "$WORK/dropped" "$WHLS/srconly-1.0.tar.gz"
+rm "$WORK/lose"
+RC1="$(apply "$NO_NETWORK")"
+RC2="$RC1"; [ "$RC1" = 2 ] || RC2="$(apply "$NO_NETWORK")"
+check 'a damaged wheel in the cache of pip: correct in at most two runs' "$RC2" 2
+check '  ... the package is complete' "$(srconly_value)" 1
+check '  ... next run is a no-op' "$(apply)" 0
+rm "$WHLS"/setuptools-*.whl
 
 # --- an index that needs a login --------------------------------------------------
 # pip removes the login from the URLs in its report, so the download step must find it
