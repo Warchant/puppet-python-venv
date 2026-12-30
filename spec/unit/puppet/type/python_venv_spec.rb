@@ -63,8 +63,8 @@ describe Puppet::Type.type(:python_venv) do
     end
 
     context 'atomic parameter' do
-      it 'defaults to false' do
-        expect(type.new(path: '/opt/venv')[:atomic]).to be false
+      it 'defaults to true' do
+        expect(type.new(path: '/opt/venv')[:atomic]).to be true
       end
 
       [true, 'true', :true].each do |value|
@@ -81,6 +81,51 @@ describe Puppet::Type.type(:python_venv) do
 
       it 'rejects other values' do
         expect { type.new(path: '/opt/venv', atomic: 'yes') }.to raise_error(Puppet::ResourceError)
+      end
+    end
+
+    context 'wheel_dir parameter' do
+      it 'has no default' do
+        expect(type.new(path: '/opt/venv')[:wheel_dir]).to be_nil
+      end
+
+      it 'accepts an absolute path' do
+        expect(type.new(path: '/opt/venv', wheel_dir: '/opt/whls')[:wheel_dir]).to eq('/opt/whls')
+      end
+
+      ['whls', '', 1].each do |value|
+        it "rejects #{value.inspect}" do
+          expect { type.new(path: '/opt/venv', wheel_dir: value) }.to raise_error(Puppet::ResourceError, %r{absolute path})
+        end
+      end
+    end
+
+    context 'incremental parameter' do
+      it 'defaults to true' do
+        expect(type.new(path: '/opt/venv')[:incremental]).to be true
+      end
+
+      it 'defaults to the value of atomic' do
+        expect(type.new(path: '/opt/venv', atomic: true)[:incremental]).to be true
+        expect(type.new(path: '/opt/venv', atomic: false)[:incremental]).to be false
+      end
+
+      it 'can be off with atomic => true' do
+        expect(type.new(path: '/opt/venv', incremental: false).to_hash).to include(atomic: true, incremental: false)
+      end
+
+      [true, 'true', :true].each do |value|
+        it "accepts #{value.inspect} with atomic => true" do
+          expect(type.new(path: '/opt/venv', atomic: true, incremental: value)[:incremental]).to be true
+        end
+      end
+
+      it 'needs atomic => true' do
+        expect { type.new(path: '/opt/venv', atomic: false, incremental: true) }.to raise_error(Puppet::Error, %r{needs atomic => true})
+      end
+
+      it 'rejects other values' do
+        expect { type.new(path: '/opt/venv', atomic: true, incremental: 'yes') }.to raise_error(Puppet::ResourceError)
       end
     end
 
@@ -192,6 +237,61 @@ describe Puppet::Type.type(:python_venv) do
     end
   end
 
+  describe 'path in its shortest form' do
+    ['/opt/app/venv', '/opt/app/venv/', '//opt//app/venv//', '/opt/./app/venv/.'].each do |path|
+      it "is /opt/app/venv for #{path}" do
+        expect(type.new(title: path)[:path]).to eq('/opt/app/venv')
+      end
+    end
+
+    it 'does not change dots in names, and keeps `..`' do
+      expect(type.new(title: '/opt/../a.b/.venv/')[:path]).to eq('/opt/../a.b/.venv')
+    end
+  end
+
+  describe 'a file resource with the same path' do
+    let(:dir) { Dir.mktmpdir('python_venv_type') }
+    let(:path) { File.join(dir, 'venv') }
+
+    after(:each) { FileUtils.rm_rf(dir) }
+
+    def venv(file, params = {})
+      resource = type.new({ path: path }.merge(params))
+      catalog.add_resource(Puppet::Type.type(:file).new(file), resource)
+      resource
+    end
+
+    context 'when the path is the symlink to a build' do
+      before(:each) { File.symlink('.venv.builds/x', path) }
+
+      it 'stops the run before the file resource deletes the symlink' do
+        expect { venv({ path: path, ensure: :directory }).pre_run_check }.to raise_error(Puppet::Error, %r{makes a directory at #{path}.*links => follow})
+      end
+
+      it 'finds the file resource also by another title, and with a slash at the end' do
+        expect { venv({ title: 'x', path: "#{path}/", ensure: :directory }).pre_run_check }.to raise_error(Puppet::Error, %r{File\[x\]})
+      end
+
+      {
+        'links => follow' => [{ ensure: :directory, links: :follow }, {}],
+        'no ensure' => [{ mode: '0755' }, {}],
+        'atomic => false' => [{ ensure: :directory }, { atomic: false }],
+        'ensure => absent of the venv' => [{ ensure: :directory }, { ensure: :absent }],
+        'another path' => [{ path: '/other', ensure: :directory }, {}],
+      }.each do |name, (file, params)|
+        it "accepts #{name}" do
+          expect { venv({ path: path }.merge(file), params).pre_run_check }.not_to raise_error
+        end
+      end
+    end
+
+    # The provider then fails before it changes the working venv, and other resources are applied
+    it 'does not stop the run when the path is still a directory' do
+      FileUtils.mkdir_p(path)
+      expect { venv({ path: path, ensure: :directory }).pre_run_check }.not_to raise_error
+    end
+  end
+
   describe 'autorequire behavior' do
     let(:catalog) { Puppet::Resource::Catalog.new }
 
@@ -265,10 +365,13 @@ describe Puppet::Type.type(:python_venv) do
 
     it 'insync? returns true only for :insync and sync returns :insync' do
       resource = type.new(path: '/opt/venv')
+      provider = instance_double('provider')
+      allow(resource).to receive(:provider).and_return(provider)
       property = resource.property(:requirements_state)
 
       expect(property.insync?(:insync)).to be true
       expect(property.insync?(:out_of_sync)).to be false
+      expect(provider).to receive(:sync_requirements).once
       expect(property.sync).to eq(:insync)
     end
   end

@@ -64,10 +64,12 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
     expect(result['exitstatus']).to eq(0)
   end
 
-  def expect_failure(result, pattern)
+  # One defect gives one error
+  def expect_failure(result, pattern, count: 1)
     expect(result['ok']).to be false
     expect(result['exitstatus']).to eq(1)
     expect(result['errors'].join("\n")).to match(pattern)
+    expect(result['error_count']).to eq(count)
   end
 
   context 'with a valid venv' do
@@ -126,6 +128,11 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
       File.write(target, "print('hellO world')\n")
       expect_ok(verify('size'))
       expect_failure(verify('hash'), %r{pkg/mod\.py: sha256 mismatch})
+    end
+
+    it 'gives one error for a truncated file in hash mode' do
+      File.write(target, 'print(')
+      expect_failure(verify('hash'), %r{size 6, expected 21})
     end
 
     it 'detects a missing file' do
@@ -227,9 +234,7 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
 
     it 'fails closed on a non-numeric size' do
       add_dist('pkg', '1.0', {}, record: "pkg-1.0.dist-info/RECORD,,abc\n")
-      result = verify('size')
-      expect(result['ok']).to be false
-      expect(result['errors'].first).to match(%r{verifier crashed})
+      expect_failure(verify('size'), %r{verifier crashed})
     end
   end
 
@@ -253,7 +258,9 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
 
     it 'rejects METADATA without a Version' do
       add_dist('pkg', '1.0', { 'pkg/x.py' => 'x' }, metadata: "Metadata-Version: 2.1\nName: pkg\n")
-      expect_failure(verify('size'), %r{METADATA has no Name/Version})
+      result = verify('size')
+      expect_failure(result, %r{METADATA has no Name/Version})
+      expect(result['distributions']).to eq([])
     end
 
     it 'rejects a zero-sized METADATA' do
@@ -261,9 +268,9 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
       expect_failure(verify('size'), %r{METADATA has no Name/Version})
     end
 
-    it 'rejects legacy egg-info installs, which cannot be verified' do
+    it 'rejects an egg-info directory without PKG-INFO' do
       FileUtils.mkdir_p(File.join(site_packages, 'old-1.0-py3.egg-info'))
-      expect_failure(verify('size'), %r{legacy egg-info})
+      expect_failure(verify('size'), %r{old-1\.0-py3\.egg-info: cannot read metadata})
     end
 
     it 'ignores other entries in site-packages' do
@@ -281,7 +288,8 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
     end
 
     it 'rejects an interpreter that is not running inside a venv' do
-      expect_failure(verify('size', python: python3), %r{not running inside a venv})
+      result = verify('size', python: python3)
+      expect_failure(result, %r{not running inside a venv}, count: result['errors'].size)
     end
 
     it 'fails when site-packages is missing (e.g. after a python minor upgrade)' do
@@ -298,5 +306,67 @@ describe 'python_venv pip provider VERIFY_SCRIPT' do
     expect(result['ok']).to be false
     expect(result['error_count']).to eq(60)
     expect(result['errors'].size).to eq(50)
+  end
+
+  # Installed by `setup.py install`: no RECORD, thus no hashes and no sizes
+  describe 'egg-info distributions' do
+    def add_egg_info(files, listed: files.keys, pkg_info: "Metadata-Version: 1.0\nName: Old_Pkg\nVersion: 1.0\n")
+      egg_info = File.join(site_packages, 'Old_Pkg-1.0-py3.10.egg-info')
+      FileUtils.mkdir_p(egg_info)
+      File.write(File.join(egg_info, 'PKG-INFO'), pkg_info)
+      files.each { |rel, content| File.binwrite(File.expand_path(rel, egg_info), content) }
+      File.write(File.join(egg_info, 'installed-files.txt'), "#{(listed + ['PKG-INFO']).join("\n")}\n") if listed
+      egg_info
+    end
+
+    ['size', 'hash'].each do |mode|
+      it "accepts one in #{mode} mode, and gives the size of each file" do
+        add_egg_info({ '../old.py' => "VALUE = 1\n", '../../../../bin/old-script' => '#!x' })
+        result = verify(mode)
+        expect_ok(result)
+        expect(result['files']).to eq(3)
+        expect(result['distributions']).to eq(['old-pkg==1.0'])
+        expect(result['legacy']).to eq(['old-pkg==1.0'])
+        lib = site_packages.delete_prefix("#{venv}/")
+        expect(result['unhashed']).to eq("#{lib}/old.py" => 10, 'bin/old-script' => 3, "#{lib}/Old_Pkg-1.0-py3.10.egg-info/PKG-INFO" => 49)
+      end
+    end
+
+    it 'gives the same result through a symlink to the venv' do
+      add_egg_info({ '../old.py' => "VALUE = 1\n" })
+      link = File.join(tmpdir, 'link')
+      File.symlink(venv, link)
+      direct = verify('size')
+      linked = verify('size', python: File.join(link, 'bin', 'python'), path: link)
+      expect_ok(linked)
+      expect(linked['unhashed']).to eq(direct['unhashed'])
+    end
+
+    it 'rejects one with a missing file' do
+      add_egg_info({ '../old.py' => 'x' }, listed: ['../old.py', '../gone.py'])
+      expect_failure(verify('size'), %r{gone\.py: missing})
+    end
+
+    it 'does not need .pyc files, and accepts a listed directory' do
+      egg_info = add_egg_info({ '../old.py' => 'x' }, listed: ['../old.py', '../__pycache__/old.cpython-310.pyc', '../old_dir'])
+      FileUtils.mkdir_p(File.expand_path('../old_dir', egg_info))
+      expect_ok(verify('size'))
+    end
+
+    it 'rejects one without a version' do
+      add_egg_info({}, pkg_info: "Metadata-Version: 1.0\nName: old\n")
+      result = verify('size')
+      expect_failure(result, %r{PKG-INFO has no Name/Version})
+      expect(result['distributions'] + result['legacy']).to eq([])
+    end
+
+    it 'accepts one without a file list, and an egg-info that is one file' do
+      add_egg_info({ '../old.py' => 'x' }, listed: nil)
+      File.write(File.join(site_packages, 'single-2.0.egg-info'), "Metadata-Version: 1.0\nName: single\nVersion: 2.0\n")
+      result = verify('hash')
+      expect_ok(result)
+      expect(result['legacy']).to eq(['old-pkg==1.0', 'single==2.0'])
+      expect(result['unhashed']).to eq({})
+    end
   end
 end

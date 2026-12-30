@@ -64,6 +64,7 @@ Default value: `insync`
 The following parameters are available in the `python_venv` type.
 
 * [`atomic`](#-python_venv--atomic)
+* [`incremental`](#-python_venv--incremental)
 * [`path`](#-python_venv--path)
 * [`pip_args`](#-python_venv--pip_args)
 * [`provider`](#-python_venv--provider)
@@ -73,26 +74,53 @@ The following parameters are available in the `python_venv` type.
 * [`combined`](#-python_venv--combined)
 * [`system_site_packages`](#-python_venv--system_site_packages)
 * [`verify`](#-python_venv--verify)
+* [`wheel_dir`](#-python_venv--wheel_dir)
 
 ##### <a name="-python_venv--atomic"></a>`atomic`
 
 Valid values: `true`, `false`, `true`, `false`
 
 How the venv is replaced when it has to be rebuilt.
-* `false` (default): delete the venv and build it again in place. Needs disk space
-  for one venv; the venv is unavailable during the rebuild, and stays unavailable
-  if the rebuild fails, until a later run succeeds.
-* `true`: build the new venv next to the active one and switch to it atomically
-  (`path` becomes a symlink to the active build). Applications see the old venv or
-  the new one, never a partial one, and a failed rebuild keeps the old venv. Needs
-  disk space for two venvs during a rebuild.
-Changing it takes effect at the next rebuild.
+* `true` (default): build the new venv next to the active one and switch to it
+  atomically (`path` becomes a symlink to the active build). Applications see the old
+  venv or the new one, never a partial one, and a failed rebuild keeps the old venv.
+  Needs disk space for two venvs during a rebuild.
+* `false`: delete the venv and build it again in place. Needs disk space for one
+  venv; the venv is unavailable during the rebuild, and stays unavailable if the
+  rebuild fails, until a later run succeeds.
+Changing it takes effect at the next rebuild. With `true`, a `file`
+resource for the same path must not have `ensure => directory`, except with
+`links => follow`.
 
-Default value: `false`
+Default value: `true`
+
+##### <a name="-python_venv--incremental"></a>`incremental`
+
+Valid values: `true`, `false`, `true`, `false`
+
+How a new build starts when requirements change. Needs `atomic => true`. The default is
+the value of `atomic`.
+* `false`: every build starts from an empty venv.
+* `true`: when requirements were only added or changed, the new build starts as a
+  copy of the active venv, and pip installs only the difference. The active venv
+  is not modified; the switch is the same as with `atomic => true`. If pip fails
+  (for example on a network error), the copy is kept, and the next Puppet run
+  continues in it. A failed `pip install` installs nothing, so the downloads that
+  are complete come from the pip cache: do not use `--no-cache-dir`. After 3
+  installs that did not finish, the copy is deleted and the venv is built from
+  scratch. With `wheel_dir`, a failed download is not such an install. A kept copy
+  uses the disk space of a second venv.
+A build from scratch is also used when a requirement was removed, when a
+requirements file has `-r`, `-c`, `-e`, a URL or a path, when a marker changed, when
+a hash changed and the version did not, when the interpreter or
+`system_site_packages` changed, and when the active venv fails verification or its
+packages are not those of the last commit.
+A package that is only a dependency of a changed package stays installed, even if
+the new version does not need it. A requirement without a version is not upgraded.
 
 ##### <a name="-python_venv--path"></a>`path`
 
-The path where the virtual environment should be created.
+The path where the virtual environment should be created. Must not be a mount point.
 
 ##### <a name="-python_venv--pip_args"></a>`pip_args`
 
@@ -158,6 +186,32 @@ always checked by sha256 against each package's RECORD before the venv is commit
 * `hash`: recompute the sha256 of every file. Catches any content change, but reads
   the whole venv on every run.
 * `none`: only compare the declared inputs with the committed state.
+An egg-info package (from `setup.py install`) has no hashes. For it, `size` and `hash`
+both check that its files exist and have the size that they had at the commit.
 Any failed check builds a new venv and switches to it.
 
 Default value: `size`
+
+##### <a name="-python_venv--wheel_dir"></a>`wheel_dir`
+
+A directory for package files (wheels and source archives). When it is set,
+packages are installed only from this directory (`--no-index --find-links`), and
+the provider fills it before each install:
+* If pip can resolve all requirements from the directory, no network is used.
+* Otherwise pip resolves the requirements with the index options in `pip_args`.
+  Each file that is missing is downloaded to `<wheel_dir>/.incoming/`, checked
+  against its sha256 from the index (without one: the archive checksums), and
+  then renamed into the directory. The directory never has a partial file.
+* A download that stops continues with an HTTP Range request, in the same run and
+  at the next Puppet run. Complete files are never downloaded again. A file that
+  has a hash is taken from the HTTP cache of pip if it is there.
+* A pip before 25.3 downloads whole files to resolve. It is renewed first, in the
+  same way: the pip wheel is stored in the directory too.
+Several `python_venv` resources can share one directory. Files are never deleted.
+The download uses the login of the index from the same places as pip: the URLs in
+`pip_args` and in the pip configuration, and `.netrc`.
+The download does not read `--trusted-host`, `cert` of the pip configuration, or
+index options in a requirements file: put the sources and `--cert` in `pip_args`.
+For a source archive, a wheel is built once and stored in `<wheel_dir>/.built/`. This
+is not possible when a requirements file has hashes: then the directory must have the
+build requirements (for example `setuptools`). Needs pip 22.2 or newer in the venv.

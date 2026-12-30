@@ -7,7 +7,8 @@ on:
 jobs:
   ci:
     name: Lint, Build, Test (Puppet ${{ matrix.puppet }}, Ruby ${{ matrix.ruby }})
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: newer images have no Ruby 3.1.5 and no Python 3.9
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

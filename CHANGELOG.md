@@ -2,6 +2,78 @@
 
 All notable changes to this project will be documented in this file.
 
+## Release 0.2.0
+
+**Behavior changes**
+
+- `atomic` is now `true` by default, and the new `incremental` parameter too. The change does
+  not start a rebuild. At its next rebuild, a venv directory becomes a symlink to a build in
+  `.<name>.builds/`. The disk must have space for two venvs. When only versions change, a
+  requirement without a version is not upgraded, and packages that are not needed any more
+  can stay. To keep the behavior of 0.1.x, set `atomic => false`; this also sets
+  `incremental` to `false`.
+
+**Features**
+
+- New `wheel_dir` parameter: a local directory for package files. Packages are installed
+  only from it (`--no-index --find-links`). Before an install, each missing file is
+  downloaded to a part file, checked (sha256 from the index, or the archive checksums),
+  and renamed into the directory. A download that stops on a network failure continues
+  with an HTTP Range request, in the same run and at the next Puppet run. When the
+  directory has all files, a build needs no network. One run continues while a file grows,
+  so a link that breaks often does not stop it. An index can need a login (`pip.conf`,
+  `.netrc` or `pip_args`), a wheel is built from a package that has only a source archive,
+  and files are taken from the HTTP cache of pip if they are there.
+- New `incremental` parameter (needs `atomic => true`, and is then the default). When
+  requirements were only added or changed, the new build starts as a copy of the active venv,
+  and pip installs only the difference. If pip fails, the old venv stays active and the copy is
+  kept; the next Puppet run continues in it, and pip takes the complete downloads from
+  its cache. The copy can start from a venv of 0.1.0 and of `atomic => false` too. After 3
+  installs that did not finish, and in every case where a copy is not safe (a removed
+  requirement, a changed interpreter, a failed verification), the venv is built from
+  scratch next to the active one.
+- With `atomic => true`, a `file` resource with `ensure => directory` for the same path is an
+  error, because it would delete the symlink at each run. Set `links => follow` in it.
+- With `atomic => true`, an update does not start when the free space is less than the size of
+  the active venv and 10 % more. The run fails before it writes anything, and the old venv
+  stays. There is no check when a requirement was removed, as the new venv can be smaller.
+
+**Bugfixes**
+
+- A working venv with an egg-info package (from `setup.py install`) always failed
+  verification and was rebuilt. With a pip that makes egg-info packages, each rebuild
+  failed too. Such a package is now accepted with a warning. The sizes of its files are
+  in the commit marker, so missing and truncated files are still found.
+- With `atomic => true`, the first switch replaced a directory with a symlink in two
+  renames. For a moment there was no venv, and if the run stopped there, the next run
+  deleted both complete venvs. The two now exchange their names in one system call. On a
+  system without it, the provider writes a warning and uses two renames: if the second one
+  fails, the old venv gets its path back, and if the run stops between them, the next run
+  finishes the switch, without network.
+- With `atomic => true`, if a run stopped just after the switch, the next run was in sync:
+  the old venv stayed on the disk, and `notify` did not restart the services. The next run
+  now removes the old venv and reports a change.
+- A build that was deleted only in part (Puppet was killed) could be used again.
+- A login in the URL of a changed requirement is not written to the log any more.
+- A `path` that is a mount point fails before anything is built or deleted, with an error that
+  tells what to do. Before, the run deleted the files in it and then failed. The provider must
+  replace the venv directory, so mount the file system one directory higher.
+- An old build that cannot be deleted does not fail each run any more. The provider writes a
+  warning, and the next rebuild tries again.
+- A `path` with a slash at the end, or with two slashes, is used in its shortest form.
+- On a full disk, the provider built the venv a second time. Now the run fails with the reason,
+  and the unfinished build is deleted, so the device has its space back.
+- A requirements file with a byte order mark, with line ends that only python knows, or with
+  text that is not UTF-8 is now read as pip reads it.
+
+**Tests**
+
+- Model-based tests run random sequences of runs, network failures, kills and changes of
+  the requirements, and compare the disk with a model after each step. In some runs, the disk
+  becomes full.
+- Fuzz tests: the download gets random answers from a server, and the reader of requirements
+  files gets random files. `spec/e2e/full_disk.sh` runs real puppet and pip on a small disk.
+
 ## Release 0.1.3
 
 **Bugfixes**
