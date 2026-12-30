@@ -830,6 +830,20 @@ server.serve_forever()
     end
   end
 
+  describe '--built: the wheels that were built here' do
+    it 'names the damaged ones, and changes nothing' do
+      make_wheel(File.join(wheel_dir, 'good-1.0-py3-none-any.whl'))
+      whole = File.binread(File.join(wheel_dir, 'good-1.0-py3-none-any.whl'))
+      File.binwrite(File.join(wheel_dir, 'empty-1.0-py3-none-any.whl'), '')
+      File.binwrite(File.join(wheel_dir, 'short-1.0-py3-none-any.whl'), whole[0, whole.size / 2])
+      File.binwrite(File.join(wheel_dir, 'zeros-1.0-py3-none-any.whl'), "\0" * whole.size)
+      File.write(File.join(wheel_dir, 'notes.txt'), '')
+      before = Dir.children(wheel_dir).sort
+      expect(run_script('--built')).to include('ok' => true, 'damaged' => ['empty', 'short', 'zeros'].map { |n| "#{n}-1.0-py3-none-any.whl" })
+      expect(Dir.children(wheel_dir).sort).to eq(before)
+    end
+  end
+
   # A venv starts with the pip of python, which can be too old to resolve on a bad link
   describe '--pip: the newest pip for this python' do
     let(:python_minor) { Open3.capture2(python3, '-c', 'import sys; print("%d.%d" % sys.version_info[:2])').first.strip }

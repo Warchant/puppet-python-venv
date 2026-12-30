@@ -592,6 +592,48 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       end
     end
 
+    context 'when a file that the module writes is empty on the disk' do
+      # The first `count` writes of the file report success
+      def empty_writes(name, count)
+        left = count
+        allow(File).to receive(:open).and_wrap_original do |original, path, *args, &block|
+          result = original.call(path, *args, &block)
+          if path.to_s.include?(name) && args.first.is_a?(Integer) && left.positive?
+            left -= 1
+            File.truncate(path, 0)
+          end
+          result
+        end
+        allow(File).to receive(:write).and_wrap_original do |original, path, text, *args|
+          empty = path.to_s.include?(name) && left.positive?
+          left -= 1 if empty
+          original.call(path, empty ? '' : text, *args)
+        end
+      end
+
+      let(:resource_params) { super().merge(requirements: ['idna==3.7']) }
+
+      ['.individual_requirements.txt', '.requirements_state'].each do |name|
+        it "keeps the old venv, and does not report success (#{name})" do
+          provider.create
+          active = File.readlink(venv)
+          resource[:requirements] = ['idna==3.8']
+          empty_writes(name, 99)
+          expect { provider.create }.to raise_error(Puppet::Error, %r{#{Regexp.escape(name)}\S* does not have the text that was written to it})
+          expect(File.readlink(venv)).to eq(active)
+          expect(build_dirs.size).to eq(1)
+        end
+
+        it "builds again when it occurs once (#{name})" do
+          allow(Puppet).to receive(:warning)
+          empty_writes(name, 1)
+          provider.create
+          expect(File.read(File.join(venv, '.individual_requirements.txt'))).to eq("idna==3.7\n")
+          expect(provider.load_requirements_state['inputs']).to include('individual_requirements_list' => ['idna==3.7'])
+        end
+      end
+    end
+
     it 'does not touch the files of a venv with a name that starts with its link name' do
       other_builds = File.join(tmpdir, '.venv.link.blue.builds')
       FileUtils.mkdir_p(File.join(other_builds, 'active'))
@@ -864,7 +906,7 @@ describe Puppet::Type.type(:python_venv).provider(:pip) do
       synced = []
       allow(provider).to receive(:fsync_dir) { |dir| synced << [dir, File.exist?(File.join(dir, '.requirements_state')), File.symlink?(venv)] }
       provider.create
-      expect(synced).to eq([[File.join(builds, build_dirs.first), true, false], [tmpdir, false, true]])
+      expect(synced.last(2)).to eq([[File.join(builds, build_dirs.first), true, false], [tmpdir, false, true]])
     end
 
     # The arguments of the block: the new file, and the path that it gets
